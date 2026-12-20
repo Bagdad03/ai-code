@@ -1,0 +1,73 @@
+<!-- Modified for AI Code from Codex CLI Companion by lawlielt. -->
+
+<idea-plugin>
+    <id>dev.codexreview.cli</id>
+    <name>AI Code</name>
+    <vendor>AI Code contributors</vendor>
+
+    <description><![CDATA[
+      <p>AI Code runs Codex CLI in IntelliJ IDEA's built-in Terminal. Open multiple tabs with
+      separate sessions and choose between two local Codex profiles.</p>
+      <ul>
+        <li>Switch between Manual, Auto edits, Plan, and Auto in the same conversation.</li>
+        <li>Review and edit proposed changes in IDEA before applying them in Manual mode.</li>
+        <li>Preview Java class renames and their usages as one editable review.</li>
+        <li>Confirm Git commits and pushes separately in Manual mode.</li>
+      </ul>
+      <p>Includes Codex CLI 0.172.0 and requires the IntelliJ Terminal plugin.
+      AI Code is an independent open-source project.</p>
+    ]]></description>
+
+    <change-notes><![CDATA[
+      <p>First public release. Includes editable Manual reviews, Java class renames,
+      separate Git confirmations, and a choice of two local Codex profiles.</p>
+    ]]></change-notes>
+
+    <idea-version since-build="262" until-build="263.*"/>
+    <depends>com.intellij.modules.platform</depends>
+    <depends optional="true" config-file="plugin-java.xml">com.intellij.java</depends>
+    <depends optional="true" config-file="plugin-vcs.xml">com.intellij.modules.vcs</depends>
+    <depends optional="true" config-file="plugin-terminal.xml">org.jetbrains.plugins.terminal</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationConfigurable id="dev.codexreview.cli.settings"
+                                 parentId="tools"
+                                 displayName="AI Code"
+                                 instance="com.openai.codex.jetbrains.settings.AiCodeConfigurable"/>
+        <projectConfigurable id="dev.codexreview.cli.gitlab"
+                             parentId="dev.codexreview.cli.settings"
+                             displayName="GitLab"
+                             instance="com.openai.codex.jetbrains.settings.SystemGitLabConfigurable"/>
+        <notificationGroup id="AI Code" displayType="BALLOON" isLogByDefault="true"/>
+    </extensions>
+
+    <actions>
+        <action id="CodexReview.OpenTerminal"
+                class="com.openai.codex.jetbrains.actions.OpenCodexTerminalAction"
+                text="AI Code"
+                description="Start a new Codex session in the built-in Terminal"
+                icon="/icons/aiCode.svg">
+            <add-to-group group-id="MainToolbarRight" anchor="last"/>
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+        <action id="CodexReview.UpdateFromZip"
+                class="com.openai.codex.jetbrains.actions.UpdateAiCodeAction"
+                text="Update AI Code from ZIP..."
+                description="Load a newer AI Code release from a local ZIP">
+            <add-to-group group-id="ToolsMenu" anchor="after" relative-to-action="CodexReview.OpenTerminal"/>
+        </action>
+        <action id="CodexReview.ConfigureGitLabRead"
+                class="com.openai.codex.jetbrains.actions.ConfigureGitLabReadAction"
+                text="Configure AI Code GitLab Access"
+                description="Store a GitLab read API token in IDEA Password Safe">
+            <add-to-group group-id="ToolsMenu" anchor="after" relative-to-action="CodexReview.OpenTerminal"/>
+        </action>
+        <action id="CodexReview.SendEditorReference"
+                class="com.openai.codex.jetbrains.actions.SendToCodexAction"
+                text="Send to AI Code"
+                description="Stage the current file or selection in the selected AI Code session"
+                icon="AllIcons.Actions.Diff">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

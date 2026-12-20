@@ -1,0 +1,8 @@
+<!-- Modified for AI Code from Codex CLI Companion by lawlielt. -->
+
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <projectService serviceInterface="com.openai.codex.jetbrains.terminal.CodexReviewTerminalLauncher"
+                        serviceImplementation="com.openai.codex.jetbrains.terminal.JetBrainsCodexReviewTerminalLauncher"/>
+    </extensions>
+</idea-plugin>

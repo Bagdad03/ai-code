@@ -1,0 +1,14 @@
+AI Code
+
+This project includes and modifies Codex CLI Companion by lawlielt.
+Copyright 2026 lawlielt.
+https://github.com/lawlielt/codex-jetbrains
+
+The upstream code used as the basis for AI Code is available at
+https://github.com/lawlielt/codex-jetbrains/tree/0a51b2ff5681cc761f44fc42c4aed1e57ca7f42d
+and is licensed under the Apache License, Version 2.0.
+
+Distributions with the bundled terminal client include a modified build of
+OpenAI Codex. See native/LICENSE and native/NOTICE in the distribution and
+native/codex-tui.patch in the source repository. The native/licenses directory
+contains the V8, Rusty V8 and Ratatui license notices.

@@ -1,0 +1,5 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <vcs.fileListenerIgnoredFilesProvider implementation="com.openai.codex.jetbrains.bridge.OpenDiffVcsIgnoredFilesProvider"/>
+    </extensions>
+</idea-plugin>

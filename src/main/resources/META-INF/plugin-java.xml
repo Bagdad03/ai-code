@@ -1,0 +1,6 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <projectService serviceInterface="com.openai.codex.jetbrains.bridge.JavaRenameEngine"
+                        serviceImplementation="com.openai.codex.jetbrains.bridge.IdeaJavaRenameEngine"/>
+    </extensions>
+</idea-plugin>

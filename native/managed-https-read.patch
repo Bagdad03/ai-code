@@ -1,0 +1,1330 @@
+diff --git a/codex-rs/app-server/src/bespoke_event_handling.rs b/codex-rs/app-server/src/bespoke_event_handling.rs
+--- a/codex-rs/app-server/src/bespoke_event_handling.rs
++++ b/codex-rs/app-server/src/bespoke_event_handling.rs
+@@ -1155,6 +1155,17 @@
+                 outgoing.send_server_notification(notification).await;
+             }
+             if let Some(params) = dynamic_tool_call_params {
++                if crate::managed_https::enabled()
++                    && params.namespace.is_none()
++                    && codex_core::is_managed_read_tool(&params.tool)
++                {
++                    tokio::spawn(crate::managed_https::handle_call(
++                        params,
++                        outgoing,
++                        conversation,
++                    ));
++                    return;
++                }
+                 let call_id = params.call_id.clone();
+                 let (_pending_request_id, rx) = outgoing
+                     .send_request(ServerRequestPayload::DynamicToolCall(params))
+diff --git a/codex-rs/app-server/src/lib.rs b/codex-rs/app-server/src/lib.rs
+--- a/codex-rs/app-server/src/lib.rs
++++ b/codex-rs/app-server/src/lib.rs
+@@ -133,6 +133,7 @@
+ mod log_write_warning;
+ #[cfg(unix)]
+ mod managed_daemon;
++mod managed_https;
+ mod mcp_refresh;
+ mod message_processor;
+ mod model_catalog;
+diff --git a/codex-rs/app-server/src/managed_https.rs b/codex-rs/app-server/src/managed_https.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/app-server/src/managed_https.rs
+@@ -0,0 +1,537 @@
++//! Turn-bound, read-only operations for the AI Code relay.
++
++use crate::outgoing_message::ConnectionId;
++use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
++use base64::Engine;
++use base64::engine::general_purpose::STANDARD;
++use codex_app_server_protocol::DynamicToolCallOutputContentItem;
++use codex_app_server_protocol::DynamicToolCallParams;
++use codex_app_server_protocol::DynamicToolCallResponse;
++use codex_core::CodexThread;
++use codex_core::MANAGED_GIT_STATUS_TOOL_NAME;
++use codex_core::MANAGED_GITLAB_TOOL_NAME;
++use codex_core::MANAGED_HTTPS_TOOL_NAME;
++use codex_core::ManagedHttpsTurn;
++use codex_core::TurnInputRequest;
++use codex_core::WithTurnExtensionData;
++use codex_extension_api::ExtensionDataInit;
++use codex_http_client::ClientRouteClass;
++use codex_http_client::HttpClientFactory;
++use codex_http_client::HttpError;
++use codex_http_client::NetworkPermit;
++use codex_http_client::NetworkPolicyDenied;
++use codex_http_client::RouteAwareClientPool;
++use codex_protocol::dynamic_tools::DynamicToolResponse;
++use codex_protocol::protocol::Op;
++use serde::Deserialize;
++use serde_json::Value;
++use serde_json::json;
++use std::sync::Arc;
++use std::time::Duration;
++use tokio::time::Instant;
++use tokio::time::timeout;
++use tokio::time::timeout_at;
++use tokio_util::sync::CancellationToken;
++use url::Url;
++use uuid::Uuid;
++
++const CONFIRM_TOOL: &str = "aiCodeConfirmHttps";
++const EXTRACT_TOOL: &str = "aiCodeExtractHttps";
++const GIT_STATUS_TOOL: &str = "aiCodeReadGitStatus";
++const RESOLVE_GITLAB_TOOL: &str = "aiCodeResolveGitLab";
++const CONFIRM_GITLAB_TOOL: &str = "aiCodeConfirmGitLab";
++const READ_GITLAB_TOOL: &str = "aiCodeReadGitLab";
++const MAX_URL_BYTES: usize = 8 * 1024;
++const MAX_BRANCH_BYTES: usize = 4 * 1024;
++const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
++const MAX_RESULT_BYTES: usize = 256 * 1024;
++const MAX_REDIRECTS: usize = 5;
++const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
++const CONFIRM_TIMEOUT: Duration = Duration::from_secs(180);
++const EXTRACT_TIMEOUT: Duration = Duration::from_secs(20);
++const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(20);
++const GITLAB_READ_TIMEOUT: Duration = Duration::from_secs(40);
++const TURN_ENDED: &str = "The AI Code turn or its IDE connection ended.";
++
++type ToolResult<T> = Result<T, &'static str>;
++
++pub(crate) fn enabled() -> bool {
++    std::env::var_os("AI_CODE_MANAGED_HTTPS").is_some_and(|value| value == "1")
++}
++
++pub(crate) fn bind_to_turn(
++    input: TurnInputRequest,
++    connection_id: ConnectionId,
++    disconnect: CancellationToken,
++) -> WithTurnExtensionData<TurnInputRequest> {
++    if !enabled() {
++        return input.into();
++    }
++    let mut extensions = ExtensionDataInit::new();
++    extensions.insert(ManagedHttpsTurn {
++        connection_id: connection_id.0,
++        disconnect,
++    });
++    WithTurnExtensionData::new(input, extensions)
++}
++
++pub(crate) async fn handle_call(
++    params: DynamicToolCallParams,
++    outgoing: ThreadScopedOutgoingMessageSender,
++    conversation: Arc<CodexThread>,
++) {
++    let Some((binding, turn_cancelled)) = conversation.managed_https_turn(&params.turn_id).await
++    else {
++        if conversation.current_turn_id().await.as_deref() == Some(params.turn_id.as_str()) {
++            submit_response(&conversation, params.call_id, failure(TURN_ENDED)).await;
++        }
++        return;
++    };
++    let operation = Operation {
++        call: &params,
++        outgoing: &outgoing,
++        owner: ConnectionId(binding.connection_id),
++        turn_cancelled: &turn_cancelled,
++        disconnected: &binding.disconnect,
++    };
++    let config = conversation.config().await;
++    let result = operation
++        .run(config.http_client_factory())
++        .await
++        .unwrap_or_else(failure);
++    if turn_cancelled.is_cancelled() {
++        return;
++    }
++    submit_response(&conversation, params.call_id, result).await;
++}
++
++async fn submit_response(
++    conversation: &CodexThread,
++    call_id: String,
++    result: DynamicToolCallResponse,
++) {
++    let response = DynamicToolResponse {
++        content_items: result.content_items.into_iter().map(Into::into).collect(),
++        success: result.success,
++    };
++    let _ = conversation
++        .submit(Op::DynamicToolResponse {
++            id: call_id,
++            response,
++        })
++        .await;
++}
++
++struct Operation<'a> {
++    call: &'a DynamicToolCallParams,
++    outgoing: &'a ThreadScopedOutgoingMessageSender,
++    owner: ConnectionId,
++    turn_cancelled: &'a CancellationToken,
++    disconnected: &'a CancellationToken,
++}
++
++impl Operation<'_> {
++    async fn run(&self, factory: HttpClientFactory) -> ToolResult<DynamicToolCallResponse> {
++        let response = match self.call.tool.as_str() {
++            MANAGED_HTTPS_TOOL_NAME => self.read_https(factory).await,
++            MANAGED_GIT_STATUS_TOOL_NAME => self.read_git_status().await,
++            MANAGED_GITLAB_TOOL_NAME => self.read_gitlab(factory).await,
++            _ => Err("The AI Code read tool is unavailable."),
++        }?;
++        if !valid_text_result(&response) {
++            return Err("The IDE returned an invalid AI Code read result.");
++        }
++        Ok(response)
++    }
++
++    async fn read_git_status(&self) -> ToolResult<DynamicToolCallResponse> {
++        if !self
++            .call
++            .arguments
++            .as_object()
++            .is_some_and(|args| args.is_empty())
++        {
++            return Err("Git status does not accept arguments.");
++        }
++        self.relay_stage(GIT_STATUS_TOOL, json!({}), LOCAL_READ_TIMEOUT, None)
++            .await
++    }
++
++    async fn read_gitlab(&self, factory: HttpClientFactory) -> ToolResult<DynamicToolCallResponse> {
++        let has_mr = gitlab_request_has_mr(&self.call.arguments)?;
++        let resolved = self
++            .relay_stage(
++                RESOLVE_GITLAB_TOOL,
++                self.call.arguments.clone(),
++                LOCAL_READ_TIMEOUT,
++                None,
++            )
++            .await?;
++        if !resolved.success {
++            return Ok(resolved);
++        }
++        let [DynamicToolCallOutputContentItem::InputText { text }] =
++            resolved.content_items.as_slice()
++        else {
++            return Err("The IDE returned an invalid GitLab destination.");
++        };
++        if text.len() > MAX_RESULT_BYTES {
++            return Err("The IDE returned an oversized GitLab destination.");
++        }
++        let (url, branch) = gitlab_destination(text, has_mr)?;
++        let mut origin = url.clone();
++        origin.set_path("/");
++        let policy = factory
++            .network_policy()
++            .clone()
++            .for_current_account()
++            .requiring_explicit_destinations();
++        let permit = policy.acquire(&origin).map_err(policy_error)?;
++
++        let challenge = Uuid::new_v4().to_string();
++        let approval = self
++            .relay_stage(
++                CONFIRM_GITLAB_TOOL,
++                json!({"url": url.as_str(), "challenge": challenge}),
++                CONFIRM_TIMEOUT,
++                Some(&permit),
++            )
++            .await?;
++        if !approval.success {
++            return Ok(approval);
++        }
++        if !is_approved(approval, &challenge) {
++            return Err("The IDE did not confirm the GitLab read.");
++        }
++        permit.check().map_err(policy_error)?;
++        let result = self
++            .relay_stage(
++                READ_GITLAB_TOOL,
++                json!({"url": url.as_str(), "branch": branch}),
++                GITLAB_READ_TIMEOUT,
++                Some(&permit),
++            )
++            .await?;
++        permit.check().map_err(policy_error)?;
++        Ok(result)
++    }
++
++    async fn read_https(&self, factory: HttpClientFactory) -> ToolResult<DynamicToolCallResponse> {
++        #[derive(Deserialize)]
++        #[serde(deny_unknown_fields)]
++        struct Arguments {
++            url: String,
++        }
++
++        let args: Arguments = serde_json::from_value(self.call.arguments.clone())
++            .map_err(|_| "Provide one absolute HTTPS URL.")?;
++        let url = parse_url(&args.url)?;
++        let policy = factory
++            .network_policy()
++            .clone()
++            .for_current_account()
++            .requiring_explicit_destinations();
++        let original_permit = policy.acquire(&url).map_err(policy_error)?;
++
++        let challenge = Uuid::new_v4().to_string();
++        let approval = self
++            .relay_stage(
++                CONFIRM_TOOL,
++                json!({"url": url.as_str(), "challenge": challenge}),
++                CONFIRM_TIMEOUT,
++                None,
++            )
++            .await?;
++        if !is_approved(approval, &challenge) {
++            return Err("HTTPS reading was cancelled or declined in the IDE.");
++        }
++        original_permit.check().map_err(policy_error)?;
++        // Preserve the resolved proxy policy and live application policy without account cookies.
++        let factory =
++            HttpClientFactory::new(factory.outbound_proxy_policy()).with_network_policy(policy);
++        let transport = RouteAwareClientPool::new_without_redirects_or_request_logging(
++            factory,
++            ClientRouteClass::Other,
++        );
++        let page = tokio::select! {
++            biased;
++            _ = self.turn_cancelled.cancelled() => return Err(TURN_ENDED),
++            _ = self.disconnected.cancelled() => return Err(TURN_ENDED),
++            result = timeout(FETCH_TIMEOUT, original_permit.run(fetch(&transport, url))) => {
++                result.map_err(|_| "HTTPS read timed out.")?.map_err(policy_error)??
++            }
++        };
++        self.relay_stage(
++            EXTRACT_TOOL,
++            json!({
++                "contentType": page.content_type,
++                "url": page.url.as_str(),
++                "body": STANDARD.encode(page.body),
++            }),
++            EXTRACT_TIMEOUT,
++            None,
++        )
++        .await
++    }
++
++    async fn relay_stage(
++        &self,
++        tool: &str,
++        arguments: Value,
++        wait: Duration,
++        permit: Option<&NetworkPermit>,
++    ) -> ToolResult<DynamicToolCallResponse> {
++        let mut request = self.call.clone();
++        request.tool = tool.to_string();
++        request.arguments = arguments;
++        let deadline = Instant::now() + wait;
++        let (id, receiver) = tokio::select! {
++            biased;
++            _ = self.turn_cancelled.cancelled() => return Err(TURN_ENDED),
++            _ = self.disconnected.cancelled() => return Err(TURN_ENDED),
++            _ = policy_revoked(permit) => return Err(policy_error(NetworkPolicyDenied::Revoked)),
++            result = timeout_at(deadline, self.outgoing.send_managed_https_request(self.owner, request)) => {
++                result.ok().flatten().ok_or("The AI Code IDE relay is unavailable.")?
++            }
++        };
++        let result = tokio::select! {
++            biased;
++            _ = self.turn_cancelled.cancelled() => Err(TURN_ENDED),
++            _ = self.disconnected.cancelled() => Err(TURN_ENDED),
++            _ = policy_revoked(permit) => Err(policy_error(NetworkPolicyDenied::Revoked)),
++            result = timeout_at(deadline, receiver) => match result {
++                Ok(Ok(Ok(value))) => serde_json::from_value(value)
++                    .map_err(|_| "The IDE sent an invalid AI Code read response."),
++                Ok(_) => Err("The AI Code IDE relay is unavailable."),
++                Err(_) => Err("The IDE did not respond to the AI Code read request in time."),
++            }
++        };
++        if result.is_err() {
++            self.outgoing.resolve_server_request(id).await;
++        }
++        result
++    }
++}
++
++async fn policy_revoked(permit: Option<&NetworkPermit>) {
++    match permit {
++        Some(permit) => permit.revoked().await,
++        None => std::future::pending().await,
++    }
++}
++
++fn valid_text_result(response: &DynamicToolCallResponse) -> bool {
++    let mut size = 0usize;
++    !response.content_items.is_empty()
++        && response.content_items.iter().all(|item| match item {
++            DynamicToolCallOutputContentItem::InputText { text } => {
++                size = size.saturating_add(text.len());
++                size <= MAX_RESULT_BYTES
++            }
++            _ => false,
++        })
++}
++
++fn gitlab_request_has_mr(arguments: &Value) -> ToolResult<bool> {
++    let args = arguments
++        .as_object()
++        .ok_or("Pass a GitLab MR URL or an empty object.")?;
++    if args.is_empty() {
++        return Ok(false);
++    }
++    let url = args
++        .get("mrUrl")
++        .filter(|_| args.len() == 1)
++        .and_then(Value::as_str)
++        .ok_or("The only supported GitLab argument is an HTTPS MR URL.")?;
++    gitlab_url(url)?;
++    Ok(true)
++}
++
++fn gitlab_destination(text: &str, has_mr: bool) -> ToolResult<(Url, Option<String>)> {
++    let destination: Value = serde_json::from_str(text)
++        .map_err(|_| "The IDE returned an invalid GitLab destination.")?;
++    let args = destination
++        .as_object()
++        .filter(|args| args.len() == 2)
++        .ok_or("The IDE returned an invalid GitLab destination.")?;
++    let url = args
++        .get("url")
++        .and_then(Value::as_str)
++        .ok_or("The IDE returned an invalid GitLab URL.")?;
++    let branch = match args.get("branch") {
++        Some(Value::Null) if has_mr => None,
++        Some(Value::String(branch))
++            if !has_mr
++                && !branch.is_empty()
++                && branch.len() <= MAX_BRANCH_BYTES
++                && !branch.chars().any(char::is_control) =>
++        {
++            Some(branch.clone())
++        }
++        _ => return Err("The IDE returned an invalid GitLab branch."),
++    };
++    Ok((gitlab_url(url)?, branch))
++}
++
++fn gitlab_url(raw: &str) -> ToolResult<Url> {
++    let url = parse_url(raw)?;
++    if url.query().is_some() || raw.contains('#') {
++        return Err("Use a GitLab URL without a query string or a fragment.");
++    }
++    Ok(url)
++}
++
++fn is_approved(response: DynamicToolCallResponse, challenge: &str) -> bool {
++    response.success
++        && matches!(
++            response.content_items.as_slice(),
++            [DynamicToolCallOutputContentItem::InputText { text }]
++                if text == &format!("IDE_HTTPS_APPROVED:{challenge}")
++        )
++}
++
++struct Page {
++    url: Url,
++    content_type: String,
++    body: Vec<u8>,
++}
++
++async fn fetch(transport: &RouteAwareClientPool, mut url: Url) -> ToolResult<Page> {
++    for redirects in 0..=MAX_REDIRECTS {
++        let mut response = transport
++            .get(url.clone())
++            .send()
++            .await
++            .map_err(http_error)?;
++        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
++            if redirects == MAX_REDIRECTS {
++                return Err("HTTPS read reached the redirect limit.");
++            }
++            let location = response
++                .headers()
++                .get("location")
++                .and_then(|value| value.to_str().ok());
++            url = redirect_url(
++                &url,
++                location.ok_or("HTTPS redirect did not supply a valid destination.")?,
++            )?;
++            continue;
++        }
++        if matches!(response.status().as_u16(), 401 | 403) {
++            return Err("The HTTPS server requires authentication or refused access.");
++        }
++        if !response.status().is_success() {
++            return Err("The HTTPS server returned an unsuccessful status.");
++        }
++        let content_type = response
++            .headers()
++            .get("content-type")
++            .and_then(|value| value.to_str().ok())
++            .unwrap_or("application/octet-stream")
++            .to_string();
++        let mut body = Vec::new();
++        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
++            if chunk.len() > MAX_BODY_BYTES - body.len() {
++                return Err("The HTTPS document exceeds the 8 MiB limit.");
++            }
++            body.extend_from_slice(&chunk);
++        }
++        return Ok(Page {
++            url,
++            content_type,
++            body,
++        });
++    }
++    Err("HTTPS read reached the redirect limit.")
++}
++
++fn parse_url(raw: &str) -> ToolResult<Url> {
++    if !raw
++        .get(..8)
++        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
++    {
++        return Err("Provide an absolute HTTPS URL.");
++    }
++    validate_raw_url(raw)?;
++    validate_url(Url::parse(raw).map_err(|_| "The HTTPS URL is invalid.")?)
++}
++
++fn redirect_url(base: &Url, location: &str) -> ToolResult<Url> {
++    validate_raw_url(location)?;
++    validate_url(
++        base.join(location)
++            .map_err(|_| "The HTTPS redirect URL is invalid.")?,
++    )
++}
++
++fn validate_raw_url(raw: &str) -> ToolResult<()> {
++    if raw.len() > MAX_URL_BYTES
++        || raw.trim() != raw
++        || raw.chars().any(|ch| ch.is_control() || ch == '\\')
++    {
++        return Err("The HTTPS URL is invalid.");
++    }
++    let authority = raw.strip_prefix("//").or_else(|| {
++        raw.get(..8)
++            .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
++            .map(|_| &raw[8..])
++    });
++    if authority.is_some_and(|authority| {
++        authority
++            .trim_start_matches('/')
++            .split(['/', '?', '#'])
++            .next()
++            .is_some_and(|host| host.contains('@'))
++    }) {
++        return Err("The HTTPS URL contains user information.");
++    }
++    Ok(())
++}
++
++fn validate_url(mut url: Url) -> ToolResult<Url> {
++    if url.scheme() != "https" || url.host_str().is_none() {
++        return Err("The resource or redirect destination must use HTTPS.");
++    }
++    if !url.username().is_empty() || url.password().is_some() {
++        return Err("The HTTPS URL contains user information.");
++    }
++    if url.as_str().len() > MAX_URL_BYTES {
++        return Err("The HTTPS URL is too long.");
++    }
++    url.set_fragment(None);
++    Ok(url)
++}
++
++fn http_error(error: HttpError) -> &'static str {
++    match error {
++        HttpError::Policy(error) => policy_error(error),
++        _ => "The HTTPS resource could not be read.",
++    }
++}
++
++fn policy_error(error: NetworkPolicyDenied) -> &'static str {
++    match error {
++        NetworkPolicyDenied::Unavailable => {
++            "An active managed application network allowlist is required."
++        }
++        NetworkPolicyDenied::Destination => {
++            "The HTTPS destination is denied by managed application network policy."
++        }
++        NetworkPolicyDenied::Revoked => "Managed application network permission was revoked.",
++        NetworkPolicyDenied::UnsupportedTransport => "The managed HTTPS transport is unavailable.",
++    }
++}
++
++fn failure(text: &str) -> DynamicToolCallResponse {
++    DynamicToolCallResponse {
++        content_items: vec![DynamicToolCallOutputContentItem::InputText {
++            text: text.to_string(),
++        }],
++        success: false,
++    }
++}
++
++#[cfg(test)]
++#[path = "managed_https_tests.rs"]
++mod tests;
+diff --git a/codex-rs/app-server/src/managed_https_tests.rs b/codex-rs/app-server/src/managed_https_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/app-server/src/managed_https_tests.rs
+@@ -0,0 +1,134 @@
++use super::*;
++use codex_http_client::DestinationPolicy;
++use codex_http_client::NetworkPolicyController;
++
++#[test]
++fn accepts_only_absolute_https_without_credentials() {
++    let url = parse_url("https://docs.example/page?release=1#heading").unwrap();
++    assert_eq!(url.as_str(), "https://docs.example/page?release=1");
++    for candidate in [
++        "http://docs.example/",
++        "https:docs.example",
++        "https://name:secret@docs.example/",
++        "https://@docs.example/",
++        "https://docs.example/\nnext",
++    ] {
++        assert!(parse_url(candidate).is_err());
++    }
++}
++
++#[test]
++fn redirects_remain_https_and_each_new_host_requires_policy_permission() {
++    let base = parse_url("https://docs.example/release/intro").unwrap();
++    let same_host = redirect_url(&base, "../readme").unwrap();
++    assert_eq!(same_host.as_str(), "https://docs.example/readme");
++    assert!(redirect_url(&base, "http://docs.example/readme").is_err());
++    assert!(redirect_url(&base, "//@docs.example/readme").is_err());
++    assert!(redirect_url(&base, " //@docs.example/readme").is_err());
++    assert!(redirect_url(&base, "/readme?example=https://user@example.com").is_ok());
++    let different_host = redirect_url(&base, "https://other.example/readme").unwrap();
++    let controller = NetworkPolicyController::default();
++    let policy = controller.policy().requiring_explicit_destinations();
++    assert!(controller.publish(
++        policy.revision(),
++        DestinationPolicy::Restricted {
++            allowed_hosts: ["docs.example".to_string()].into_iter().collect(),
++        },
++    ));
++    assert!(policy.acquire(&same_host).is_ok());
++    assert_eq!(
++        policy.acquire(&different_host).err(),
++        Some(NetworkPolicyDenied::Destination),
++    );
++}
++
++#[test]
++fn proof_is_scoped_to_the_current_challenge() {
++    assert!(!is_approved(failure("IDE_HTTPS_APPROVED:nonce"), "nonce"));
++    let proof = DynamicToolCallResponse {
++        success: true,
++        content_items: vec![DynamicToolCallOutputContentItem::InputText {
++            text: "IDE_HTTPS_APPROVED:nonce".to_string(),
++        }],
++    };
++    assert!(!is_approved(proof.clone(), "different_nonce"));
++    assert!(is_approved(proof, "nonce"));
++}
++
++#[test]
++fn gitlab_arguments_only_accept_an_optional_https_mr_url() {
++    let url = "https://git.example/group/project/-/merge_requests/42";
++    assert!(!gitlab_request_has_mr(&json!({})).unwrap());
++    assert!(gitlab_request_has_mr(&json!({"mrUrl": url})).unwrap());
++    for argument in [
++        json!({"mrUrl": null}),
++        json!({"mrUrl": ""}),
++        json!({"repo": "group/project"}),
++        json!({"mrUrl": "https://user:token@git.example/project"}),
++        json!({"mrUrl": "https://git.example/group/project?token=secret"}),
++    ] {
++        assert!(gitlab_request_has_mr(&argument).is_err());
++    }
++}
++
++#[test]
++fn gitlab_resolution_requires_a_branch_only_for_the_current_branch_listing() {
++    let project = "https://git.example/group/project";
++    let mr = format!("{project}/-/merge_requests/42");
++    let list = json!({"url": project, "branch": "feature/исправление"});
++    let one = json!({"url": mr, "branch": null});
++    let (url, branch) = gitlab_destination(&list.to_string(), /*has_mr*/ false).unwrap();
++    assert_eq!(url.as_str(), project);
++    assert_eq!(branch.as_deref(), Some("feature/исправление"));
++    assert!(gitlab_destination(&list.to_string(), /*has_mr*/ true).is_err());
++    assert!(gitlab_destination(&one.to_string(), /*has_mr*/ false).is_err());
++    assert!(gitlab_destination(&one.to_string(), /*has_mr*/ true).is_ok());
++    assert!(gitlab_destination(&json!({"url": mr}).to_string(), /*has_mr*/ true).is_err());
++    assert!(
++        gitlab_destination(
++            &json!({"url": "http://git.example/", "branch": null}).to_string(),
++            /*has_mr*/ true,
++        )
++        .is_err()
++    );
++}
++
++#[test]
++fn read_callbacks_only_return_bounded_text_to_the_model() {
++    assert!(valid_text_result(&failure("GitLab is unavailable.")));
++    assert!(!valid_text_result(&failure(
++        &"x".repeat(MAX_RESULT_BYTES + 1)
++    )));
++    assert!(!valid_text_result(&DynamicToolCallResponse {
++        success: true,
++        content_items: vec![DynamicToolCallOutputContentItem::InputImage {
++            image_url: "data:image/png;base64,AA==".to_string(),
++        }],
++    }));
++}
++
++#[tokio::test]
++async fn gitlab_callback_permission_is_revoked_when_the_authorized_origin_is_removed() {
++    let controller = NetworkPolicyController::default();
++    let policy = controller.policy().requiring_explicit_destinations();
++    let url = Url::parse("https://git.example/").unwrap();
++    assert!(policy.acquire(&url).is_err());
++    assert!(controller.publish(
++        policy.revision(),
++        DestinationPolicy::Restricted {
++            allowed_hosts: ["git.example".to_string()].into_iter().collect(),
++        },
++    ));
++    let permit = policy.acquire(&url).unwrap();
++    let waiting = tokio::spawn(async move { policy_revoked(Some(&permit)).await });
++    assert!(controller.publish(
++        policy.revision(),
++        DestinationPolicy::Restricted {
++            allowed_hosts: Default::default()
++        },
++    ));
++    timeout(Duration::from_secs(1), waiting)
++        .await
++        .unwrap()
++        .unwrap();
++}
+diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
+--- a/codex-rs/app-server/src/message_processor.rs
++++ b/codex-rs/app-server/src/message_processor.rs
+@@ -1843,6 +1843,7 @@
+                         params,
+                         app_server_client_name.clone(),
+                         client_version.clone(),
++                        session.disconnect.clone(),
+                     )
+                     .await
+             }
+diff --git a/codex-rs/app-server/src/outgoing_message.rs b/codex-rs/app-server/src/outgoing_message.rs
+--- a/codex-rs/app-server/src/outgoing_message.rs
++++ b/codex-rs/app-server/src/outgoing_message.rs
+@@ -166,6 +166,7 @@
+ }
+ 
+ struct PendingCallbackEntry {
++    private_owner: Option<ConnectionId>,
+     human_approval_recipients: HashSet<ConnectionId>,
+     verification_owner: Option<ConnectionId>,
+     verification_auth_revision: Option<u64>,
+@@ -200,6 +201,55 @@
+                 Some(self.thread_id),
+             )
+             .await
++    }
++
++    /// Send only to the connection that started this managed turn. Private requests are
++    /// never replayed to new subscribers or included in protocol analytics and response logging.
++    pub(crate) async fn send_managed_https_request(
++        &self,
++        owner: ConnectionId,
++        params: codex_app_server_protocol::DynamicToolCallParams,
++    ) -> Option<(RequestId, oneshot::Receiver<ClientRequestResult>)> {
++        if !self.connection_ids.contains(&owner) {
++            return None;
++        }
++        let sender = self.outgoing.sender.reserve().await.ok()?;
++        let id = RequestId::String(format!("ai-code-https:{}", uuid::Uuid::new_v4()));
++        let request = ServerRequest::DynamicToolCall {
++            request_id: id.clone(),
++            params,
++        };
++        let (callback, response) = oneshot::channel();
++        self.outgoing.request_id_to_callback.lock().await.insert(
++            id.clone(),
++            PendingCallbackEntry {
++                private_owner: Some(owner),
++                human_approval_recipients: HashSet::new(),
++                verification_owner: None,
++                verification_auth_revision: None,
++                verification_identity: None,
++                callback,
++                thread_id: Some(self.thread_id),
++                request: ServerRequest::DynamicToolCall {
++                    request_id: id.clone(),
++                    params: codex_app_server_protocol::DynamicToolCallParams {
++                        thread_id: self.thread_id.to_string(),
++                        turn_id: String::new(),
++                        call_id: String::new(),
++                        namespace: None,
++                        tool: String::new(),
++                        arguments: serde_json::Value::Null,
++                    },
++                },
++                _diagnostics_guard: PENDING_SERVER_REQUESTS.track(),
++            },
++        );
++        sender.send(OutgoingEnvelope::ToConnection {
++            connection_id: owner,
++            message: OutgoingMessage::Request(request),
++            write_complete_tx: None,
++        });
++        Some((id, response))
+     }
+ 
+     pub(crate) fn track_effective_permissions_approval_response(
+@@ -491,6 +541,7 @@
+             request_id_to_callback.insert(
+                 id,
+                 PendingCallbackEntry {
++                    private_owner: None,
+                     human_approval_recipients: if requires_human_approval(&request) {
+                         connection_ids.unwrap_or_default().iter().copied().collect()
+                     } else {
+@@ -611,7 +662,8 @@
+         match entry {
+             Some((id, entry)) => {
+                 let completed_at_ms = now_unix_timestamp_ms();
+-                if entry.verification_owner.is_none()
++                if entry.private_owner.is_none()
++                    && entry.verification_owner.is_none()
+                     && let Ok(response) = entry.request.response_from_result(result.clone())
+                 {
+                     tracing::info!("<- response: {response:?}");
+@@ -706,6 +758,12 @@
+             .contains(&connection_id);
+         let mut callbacks = self.request_id_to_callback.lock().await;
+         let entry = callbacks.get(id)?;
++        if entry
++            .private_owner
++            .is_some_and(|owner| owner != connection_id)
++        {
++            return None;
++        }
+         if requires_human_approval(&entry.request)
+             && (!human_approval || !entry.human_approval_recipients.contains(&connection_id))
+         {
+@@ -733,8 +791,10 @@
+         let mut requests = request_id_to_callback
+             .values()
+             .filter_map(|entry| {
+-                (entry.thread_id == Some(thread_id) && entry.verification_owner.is_none())
+-                    .then_some(entry.request.clone())
++                (entry.thread_id == Some(thread_id)
++                    && entry.private_owner.is_none()
++                    && entry.verification_owner.is_none())
++                .then_some(entry.request.clone())
+             })
+             .collect::<Vec<_>>();
+         requests.sort_by(|left, right| left.id().cmp(right.id()));
+@@ -1723,6 +1783,58 @@
+     }
+ 
+     #[tokio::test]
++    async fn managed_https_requests_are_visible_and_answerable_only_by_the_turn_owner() {
++        let (tx, mut rx) = mpsc::channel::<OutgoingEnvelope>(4);
++        let outgoing = Arc::new(OutgoingMessageSender::new(
++            tx,
++            AnalyticsEventsClient::disabled(),
++        ));
++        let thread_id = ThreadId::new();
++        let owner = ConnectionId(5);
++        let subscriber = ConnectionId(6);
++        let thread = ThreadScopedOutgoingMessageSender::new(
++            Arc::clone(&outgoing),
++            vec![subscriber, owner],
++            thread_id,
++        );
++        let (id, mut response) = thread
++            .send_managed_https_request(
++                owner,
++                DynamicToolCallParams {
++                    thread_id: thread_id.to_string(),
++                    turn_id: "turn".to_string(),
++                    call_id: "call".to_string(),
++                    namespace: None,
++                    tool: "aiCodeConfirmHttps".to_string(),
++                    arguments: json!({}),
++                },
++            )
++            .await
++            .expect("owner is a thread subscriber");
++        assert!(matches!(&id, RequestId::String(value) if value.starts_with("ai-code-https:")));
++        let Some(OutgoingEnvelope::ToConnection { connection_id, .. }) = rx.recv().await else {
++            panic!("expected a targeted request");
++        };
++        assert_eq!(connection_id, owner);
++        outgoing
++            .replay_requests_to_connection_for_thread(subscriber, thread_id)
++            .await;
++        assert!(rx.try_recv().is_err());
++        outgoing
++            .notify_client_response(subscriber, id.clone(), json!({"success": false}))
++            .await;
++        assert!(matches!(
++            response.try_recv(),
++            Err(oneshot::error::TryRecvError::Empty)
++        ));
++        let acceptance = json!({"success": true});
++        outgoing
++            .notify_client_response(owner, id, acceptance.clone())
++            .await;
++        assert_eq!(response.await.unwrap().unwrap(), acceptance);
++    }
++
++    #[tokio::test]
+     async fn connection_closed_clears_registered_request_contexts() {
+         let (tx, _rx) = mpsc::channel::<OutgoingEnvelope>(4);
+         let outgoing =
+diff --git a/codex-rs/app-server/src/request_processors/turn_interrupt_tests.rs b/codex-rs/app-server/src/request_processors/turn_interrupt_tests.rs
+--- a/codex-rs/app-server/src/request_processors/turn_interrupt_tests.rs
++++ b/codex-rs/app-server/src/request_processors/turn_interrupt_tests.rs
+@@ -170,6 +170,7 @@
+                 turn,
+                 /*app_server_client_name*/ None,
+                 /*app_server_client_version*/ None,
++                tokio_util::sync::CancellationToken::new(),
+             )
+             .await
+             .expect("start turn")
+diff --git a/codex-rs/app-server/src/request_processors/turn_processor.rs b/codex-rs/app-server/src/request_processors/turn_processor.rs
+--- a/codex-rs/app-server/src/request_processors/turn_processor.rs
++++ b/codex-rs/app-server/src/request_processors/turn_processor.rs
+@@ -174,6 +174,7 @@
+         params: TurnStartParams,
+         app_server_client_name: Option<String>,
+         app_server_client_version: Option<String>,
++        disconnect: CancellationToken,
+     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+         validate_user_input_image_urls(&params.input)?;
+         self.turn_start_inner(
+@@ -181,6 +182,7 @@
+             params,
+             app_server_client_name,
+             app_server_client_version,
++            disconnect,
+         )
+         .await
+         .map(|response| Some(response.into()))
+@@ -581,6 +583,7 @@
+         params: TurnStartParams,
+         app_server_client_name: Option<String>,
+         app_server_client_version: Option<String>,
++        disconnect: CancellationToken,
+     ) -> Result<TurnStartResponse, JSONRPCErrorError> {
+         let (thread_id, thread) =
+             self.load_thread(&params.thread_id)
+@@ -719,34 +722,31 @@
+             )
+             .await?;
+ 
+-        let submission = thread
+-            .start_or_steer_turn(
+-                TurnInputRequest::new(input)
+-                    .with_thread_settings(thread_settings)
+-                    .on_start(TurnStartOptions {
+-                        turn_trigger: params.turn_trigger,
+-                        parent_turn_id: params.parent_turn_id,
+-                        root_turn_id: params.root_turn_id,
+-                        final_output_json_schema: params.output_schema,
+-                        service_tier: params.service_tier_for_turn,
+-                        prompt_cache_ttl: None,
+-                        cyber_access_program: params.cyber_access_program.map(Into::into),
+-                        ..Default::default()
+-                    })
+-                    .with_additional_context(additional_context)
+-                    .with_responses_metadata(params.responsesapi_client_metadata)
+-                    .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
+-                    .with_trace(self.request_trace_context(&request_id).await),
+-            )
+-            .await
+-            .map_err(|err| {
+-                let error = match err.details() {
+-                    CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+-                    _ => internal_error(format!("failed to submit turn input: {err}")),
+-                };
+-                self.track_error_response(&request_id, &error, /*error_type*/ None);
+-                error
+-            })?;
++        let input = TurnInputRequest::new(input)
++            .with_thread_settings(thread_settings)
++            .on_start(TurnStartOptions {
++                turn_trigger: params.turn_trigger,
++                parent_turn_id: params.parent_turn_id,
++                root_turn_id: params.root_turn_id,
++                final_output_json_schema: params.output_schema,
++                service_tier: params.service_tier_for_turn,
++                prompt_cache_ttl: None,
++                cyber_access_program: params.cyber_access_program.map(Into::into),
++                ..Default::default()
++            })
++            .with_additional_context(additional_context)
++            .with_responses_metadata(params.responsesapi_client_metadata)
++            .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
++            .with_trace(self.request_trace_context(&request_id).await);
++        let input = crate::managed_https::bind_to_turn(input, request_id.connection_id, disconnect);
++        let submission = thread.start_or_steer_turn(input).await.map_err(|err| {
++            let error = match err.details() {
++                CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
++                _ => internal_error(format!("failed to submit turn input: {err}")),
++            };
++            self.track_error_response(&request_id, &error, /*error_type*/ None);
++            error
++        })?;
+         let (turn_id, root_turn_id, started) = match submission {
+             TurnInputSubmission::Accepted => {
+                 return Err(internal_error(
+diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
+--- a/codex-rs/core/src/codex_thread.rs
++++ b/codex-rs/core/src/codex_thread.rs
+@@ -442,6 +442,27 @@
+         task.turn_context.extension_data.get::<T>()
+     }
+ 
++    /// Bounds managed HTTPS operations to the currently running task, including interruption.
++    pub async fn managed_https_turn(
++        &self,
++        expected_turn_id: &str,
++    ) -> Option<(Arc<crate::ManagedHttpsTurn>, CancellationToken)> {
++        let active = self.session.active_turn.lock().await;
++        let active = active.as_ref()?;
++        let task = active.task.as_ref()?;
++        if active.finishing.is_some()
++            || task.turn_context.sub_id != expected_turn_id
++            || task.cancellation_token.is_cancelled()
++        {
++            return None;
++        }
++        let binding = task
++            .turn_context
++            .extension_data
++            .get::<crate::ManagedHttpsTurn>()?;
++        Some((binding, task.cancellation_token.child_token()))
++    }
++
+     /// Returns the model selected for the named running turn's next step, not future turns.
+     /// Returns `None` if that turn is no longer running.
+     pub async fn current_turn_model(&self, expected_turn_id: &str) -> Option<String> {
+diff --git a/codex-rs/core/src/lib.rs b/codex-rs/core/src/lib.rs
+--- a/codex-rs/core/src/lib.rs
++++ b/codex-rs/core/src/lib.rs
+@@ -37,6 +37,12 @@
+ pub use thread_input::InputWaitOutcome;
+ mod turn_extension_data;
+ pub use turn_extension_data::WithTurnExtensionData;
++mod managed_https;
++pub use managed_https::MANAGED_GIT_STATUS_TOOL_NAME;
++pub use managed_https::MANAGED_GITLAB_TOOL_NAME;
++pub use managed_https::MANAGED_HTTPS_TOOL_NAME;
++pub use managed_https::ManagedHttpsTurn;
++pub use managed_https::is_managed_read_tool;
+ mod compact_model_fallback;
+ mod compact_pending_input;
+ mod compact_remote_history;
+diff --git a/codex-rs/core/src/managed_https.rs b/codex-rs/core/src/managed_https.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/core/src/managed_https.rs
+@@ -0,0 +1,67 @@
++use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
++use codex_protocol::dynamic_tools::DynamicToolSpec;
++use serde_json::Value;
++use serde_json::json;
++use tokio_util::sync::CancellationToken;
++
++pub const MANAGED_HTTPS_TOOL_NAME: &str = "read_https_resource";
++pub const MANAGED_GIT_STATUS_TOOL_NAME: &str = "read_git_status";
++pub const MANAGED_GITLAB_TOOL_NAME: &str = "read_gitlab";
++
++pub fn is_managed_read_tool(name: &str) -> bool {
++    matches!(
++        name,
++        MANAGED_HTTPS_TOOL_NAME | MANAGED_GIT_STATUS_TOOL_NAME | MANAGED_GITLAB_TOOL_NAME
++    )
++}
++
++/// Trusted, in-memory metadata supplied by the App Server when starting a managed turn.
++pub struct ManagedHttpsTurn {
++    pub connection_id: u64,
++    pub disconnect: CancellationToken,
++}
++
++pub(crate) fn tool_specs() -> [DynamicToolSpec; 3] {
++    [
++        tool_spec(
++            MANAGED_HTTPS_TOOL_NAME,
++            "Read a specific HTTPS page or document as text. It must be allowed by the managed application network policy and may require approval in the IDE.",
++            json!({
++                "type": "object",
++                "properties": {
++                    "url": {"type": "string", "description": "The absolute HTTPS URL of the resource."},
++                },
++                "required": ["url"],
++                "additionalProperties": false,
++            }),
++        ),
++        tool_spec(
++            MANAGED_GIT_STATUS_TOOL_NAME,
++            "Read the current IDE project's Git status, including the branch and staged, unstaged, and untracked paths.",
++            json!({"type": "object", "properties": {}, "additionalProperties": false}),
++        ),
++        tool_spec(
++            MANAGED_GITLAB_TOOL_NAME,
++            "Without a URL, list open GitLab merge requests for the current branch. With an MR URL, read that merge request and its unresolved discussions. Access requires the managed application network policy and approval in the IDE.",
++            json!({
++                "type": "object",
++                "properties": {
++                    "mrUrl": {
++                        "type": "string",
++                        "description": "The absolute HTTPS URL of a GitLab merge request.",
++                    },
++                },
++                "additionalProperties": false,
++            }),
++        ),
++    ]
++}
++
++fn tool_spec(name: &str, description: &str, input_schema: Value) -> DynamicToolSpec {
++    DynamicToolSpec::Function(DynamicToolFunctionSpec {
++        name: name.to_string(),
++        description: description.to_string(),
++        input_schema,
++        defer_loading: false,
++    })
++}
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -4497,7 +4497,21 @@
+                 settings = Arc::new(inherited_settings);
+             }
+         }
+-        let dynamic_tools = self.dynamic_tools().await;
++        let saved_dynamic_tools = self.dynamic_tools().await;
++        let managed_dynamic_tools = turn_context.extension_data.get::<crate::ManagedHttpsTurn>()
++            .filter(|binding| !binding.disconnect.is_cancelled())
++            .map(|_| {
++                let mut tools = saved_dynamic_tools.to_vec();
++                tools.retain(|tool| !matches!(
++                    tool,
++                    DynamicToolSpec::Function(function) if crate::is_managed_read_tool(&function.name)
++                ));
++                tools.extend(crate::managed_https::tool_specs());
++                tools
++            });
++        let dynamic_tools = managed_dynamic_tools
++            .as_deref()
++            .unwrap_or(&saved_dynamic_tools);
+         let token_budget = token_budget::resolve_token_budget(
+             turn_context.configured_token_budget.as_ref(),
+             turn_context.use_model_token_budget_defaults,
+@@ -4751,7 +4765,7 @@
+                 &mcp,
+                 &extension_data,
+                 prepared_recommendations,
+-                &dynamic_tools,
++                dynamic_tools,
+             )
+             .await?;
+             Ok::<_, CodexErr>((executor_hook_sources, mcp, tool_router, extension_data))
+diff --git a/codex-rs/http-client/src/explicit_destination_tests.rs b/codex-rs/http-client/src/explicit_destination_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/http-client/src/explicit_destination_tests.rs
+@@ -0,0 +1,47 @@
++use crate::DestinationPolicy;
++use crate::NetworkPolicy;
++use crate::NetworkPolicyController;
++use crate::NetworkPolicyDenied;
++use reqwest::Url;
++
++#[test]
++fn explicit_destination_policy_requires_a_loaded_allowlist() {
++    let url = Url::parse("https://docs.example/").unwrap();
++    assert_eq!(
++        NetworkPolicy::default()
++            .requiring_explicit_destinations()
++            .acquire(&url)
++            .err(),
++        Some(NetworkPolicyDenied::Unavailable),
++    );
++    let controller = NetworkPolicyController::default();
++    let policy = controller.policy().requiring_explicit_destinations();
++    assert!(controller.publish(policy.revision(), DestinationPolicy::Unrestricted));
++    assert_eq!(
++        policy.acquire(&url).err(),
++        Some(NetworkPolicyDenied::Unavailable)
++    );
++}
++
++#[test]
++fn explicit_destination_policy_denies_other_hosts_and_revokes_in_flight_permits() {
++    let controller = NetworkPolicyController::default();
++    let policy = controller.policy().requiring_explicit_destinations();
++    assert!(controller.publish(
++        policy.revision(),
++        DestinationPolicy::Restricted {
++            allowed_hosts: ["docs.example".to_string()].into_iter().collect(),
++        },
++    ));
++    let permit = policy
++        .acquire(&Url::parse("https://docs.example/").unwrap())
++        .unwrap();
++    assert_eq!(
++        policy
++            .acquire(&Url::parse("https://other.example/").unwrap())
++            .err(),
++        Some(NetworkPolicyDenied::Destination),
++    );
++    assert!(controller.publish(policy.revision(), DestinationPolicy::Unrestricted));
++    assert_eq!(permit.check(), Err(NetworkPolicyDenied::Revoked));
++}
+diff --git a/codex-rs/http-client/src/network_policy.rs b/codex-rs/http-client/src/network_policy.rs
+--- a/codex-rs/http-client/src/network_policy.rs
++++ b/codex-rs/http-client/src/network_policy.rs
+@@ -13,6 +13,10 @@
+ 
+ use reqwest::Url;
+ use tokio::sync::watch;
++
++#[cfg(test)]
++#[path = "explicit_destination_tests.rs"]
++mod explicit_destination_tests;
+ 
+ /// Effective application destinations, after the requirements owner has applied precedence.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -57,6 +61,7 @@
+     state: Option<Arc<Mutex<State>>>,
+     endpoints: Option<Arc<BTreeSet<Url>>>,
+     account: Option<u64>,
++    require_explicit_destinations: bool,
+ }
+ 
+ impl fmt::Debug for NetworkPolicy {
+@@ -71,6 +76,7 @@
+     fn eq(&self, other: &Self) -> bool {
+         self.endpoints == other.endpoints
+             && self.account == other.account
++            && self.require_explicit_destinations == other.require_explicit_destinations
+             && match (&self.state, &other.state) {
+                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                 (None, None) => true,
+@@ -96,6 +102,7 @@
+ 
+ enum PermitDestination {
+     Url(Url),
++    ExplicitUrl(Url),
+     UnrestrictedSdk,
+ }
+ 
+@@ -103,6 +110,9 @@
+     fn allowed_by(&self, policy: &DestinationPolicy) -> bool {
+         match self {
+             Self::Url(url) => policy.allows(url),
++            Self::ExplicitUrl(url) => {
++                matches!(policy, DestinationPolicy::Restricted { .. }) && policy.allows(url)
++            }
+             Self::UnrestrictedSdk => matches!(policy, DestinationPolicy::Unrestricted),
+         }
+     }
+@@ -144,6 +154,7 @@
+             state: Some(self.state.clone()),
+             endpoints: None,
+             account: None,
++            require_explicit_destinations: false,
+         }
+     }
+ 
+@@ -194,6 +205,7 @@
+             state: None,
+             endpoints: None,
+             account: None,
++            require_explicit_destinations: false,
+         }
+     }
+ 
+@@ -232,6 +244,7 @@
+             return None;
+         }
+         self.account = self.account.or(credentials.account);
++        self.require_explicit_destinations |= credentials.require_explicit_destinations;
+         if let Some(endpoints) = &credentials.endpoints {
+             self = self.restrict_to_endpoints(endpoints.as_ref().clone());
+         }
+@@ -241,6 +254,12 @@
+     /// Whether this transport participates in the application policy lifecycle.
+     pub fn is_managed(&self) -> bool {
+         self.state.is_some()
++    }
++
++    /// Require explicit permission from a live application destination allowlist.
++    pub fn requiring_explicit_destinations(mut self) -> Self {
++        self.require_explicit_destinations = true;
++        self
+     }
+ 
+     /// Watches effective changes; unmanaged callers have no application policy owner.
+@@ -286,13 +305,18 @@
+         {
+             return Err(NetworkPolicyDenied::Destination);
+         }
+-        self.acquire_destination(PermitDestination::Url(url.clone()))
++        let destination = if self.require_explicit_destinations {
++            PermitDestination::ExplicitUrl(url.clone())
++        } else {
++            PermitDestination::Url(url.clone())
++        };
++        self.acquire_destination(destination)
+     }
+ 
+     /// Disables SDKs without destination enforcement whenever restrictions apply.
+     /// The returned permit also cancels work if an unrestricted policy changes.
+     pub fn acquire_for_unsupported_sdk(&self) -> Result<NetworkPermit, NetworkPolicyDenied> {
+-        if self.endpoints.is_some() {
++        if self.endpoints.is_some() || self.require_explicit_destinations {
+             return Err(NetworkPolicyDenied::UnsupportedTransport);
+         }
+         self.acquire_destination(PermitDestination::UnrestrictedSdk)
+@@ -303,6 +327,9 @@
+         destination: PermitDestination,
+     ) -> Result<NetworkPermit, NetworkPolicyDenied> {
+         let Some(state) = &self.state else {
++            if matches!(destination, PermitDestination::ExplicitUrl(_)) {
++                return Err(NetworkPolicyDenied::Unavailable);
++            }
+             return Ok(NetworkPermit { inner: None });
+         };
+         let mut state = lock_state(state);
+@@ -315,7 +342,14 @@
+             .ok_or(NetworkPolicyDenied::Unavailable)?;
+         if !destination.allowed_by(policy) {
+             return Err(match destination {
+-                PermitDestination::Url(_) => NetworkPolicyDenied::Destination,
++                PermitDestination::ExplicitUrl(_)
++                    if matches!(policy, DestinationPolicy::Unrestricted) =>
++                {
++                    NetworkPolicyDenied::Unavailable
++                }
++                PermitDestination::Url(_) | PermitDestination::ExplicitUrl(_) => {
++                    NetworkPolicyDenied::Destination
++                }
+                 PermitDestination::UnrestrictedSdk => NetworkPolicyDenied::UnsupportedTransport,
+             });
+         }

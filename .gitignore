@@ -1,0 +1,14 @@
+# Modified for AI Code from Codex CLI Companion by lawlielt.
+
+.gradle/
+.intellijPlatform/
+.idea/
+build/
+out/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+compatibility/runtime/
+__pycache__/
+docs/superpowers/plans/2026-12-01-native-diff-feedback.md

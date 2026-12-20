@@ -1,0 +1,2884 @@
+diff --git a/codex-rs/tui/src/ai_code_editor_selection.rs b/codex-rs/tui/src/ai_code_editor_selection.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/tui/src/ai_code_editor_selection.rs
+@@ -0,0 +1,151 @@
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pretty_assertions::assert_eq;
++
++    #[test]
++    fn ai_code_selection_keeps_the_queue_snapshot_and_respects_dismissal() {
++        let state = tempfile::tempdir().expect("test state");
++        let file = state.path().join("editor-selection.json");
++        let source = super::EditorSelectionSource::new(file.clone());
++        std::fs::write(&file, br#"{"id":"first","path":"src/Counter.kt","startLine":14,"endLine":27,"text":"unsaved\ncode"}"#).expect("first selection");
++        let queued = source.snapshot().expect("first snapshot");
++        assert_eq!(queued.label(), "Counter.kt:14–27");
++        assert_eq!(queued.text, "unsaved\ncode");
++        assert!(source.dismiss());
++        assert!(source.snapshot().is_none());
++        std::fs::write(
++            &file,
++            br#"{"id":"second","path":"src/Other.kt","startLine":3,"endLine":3,"text":"new code"}"#,
++        )
++        .expect("second selection");
++        let live = source.snapshot().expect("second snapshot");
++        assert_eq!(live.text, "new code");
++        assert_eq!(queued.text, "unsaved\ncode");
++        let context = submission_context(&[queued]).expect("selection context");
++        let entry = context
++            .get("ai-code.editor-selection")
++            .expect("selection entry");
++        assert_eq!(
++            entry.kind,
++            codex_app_server_protocol::AdditionalContextKind::Untrusted
++        );
++        assert_eq!(
++            entry.value,
++            "IDE editor selection from src/Counter.kt:14–27\nunsaved\ncode"
++        );
++    }
++}
++use codex_app_server_protocol::AdditionalContextEntry;
++use codex_app_server_protocol::AdditionalContextKind;
++use serde::Deserialize;
++use std::collections::HashMap;
++use std::path::PathBuf;
++use std::sync::Mutex;
++use std::sync::OnceLock;
++use std::time::SystemTime;
++
++#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct EditorSelection {
++    id: String,
++    path: String,
++    start_line: usize,
++    end_line: usize,
++    text: String,
++}
++
++impl EditorSelection {
++    pub(crate) fn label(&self) -> String {
++        let file = self.path.rsplit('/').next().unwrap_or(&self.path);
++        format!("{file}:{}–{}", self.start_line, self.end_line)
++    }
++}
++
++pub(crate) fn submission_context(
++    selections: &[EditorSelection],
++) -> Option<HashMap<String, AdditionalContextEntry>> {
++    if selections.is_empty() {
++        // An explicit empty map clears the previous editor context on steers. The
++        // managed relay supplies the current AI Code mode context on a new turn.
++        return source().map(|_| HashMap::new());
++    }
++    let value = selections
++        .iter()
++        .map(|selection| {
++            format!(
++                "IDE editor selection from {}:{}–{}\n{}",
++                selection.path, selection.start_line, selection.end_line, selection.text
++            )
++        })
++        .collect::<Vec<_>>()
++        .join("\n\n");
++    Some(HashMap::from([(
++        "ai-code.editor-selection".to_owned(),
++        AdditionalContextEntry {
++            kind: AdditionalContextKind::Untrusted,
++            name: None,
++            value,
++        },
++    )]))
++}
++
++pub(crate) struct EditorSelectionSource {
++    path: PathBuf,
++    dismissed_id: Mutex<Option<String>>,
++}
++
++impl EditorSelectionSource {
++    fn new(path: PathBuf) -> Self {
++        Self {
++            path,
++            dismissed_id: Mutex::new(None),
++        }
++    }
++
++    pub(crate) fn stamp(&self) -> Option<(SystemTime, u64)> {
++        let metadata = std::fs::metadata(&self.path).ok()?;
++        Some((metadata.modified().ok()?, metadata.len()))
++    }
++
++    /// Load at the point that owns the input, so an existing queued selection never changes.
++    pub(crate) fn snapshot(&self) -> Option<EditorSelection> {
++        let value = std::fs::read(&self.path).ok()?;
++        let selection: EditorSelection = serde_json::from_slice(&value).ok()?;
++        if selection.id.is_empty()
++            || selection.path.is_empty()
++            || selection.path.chars().any(char::is_control)
++            || selection.start_line == 0
++            || selection.end_line < selection.start_line
++            || selection.text.is_empty()
++        {
++            return None;
++        }
++        let dismissed_id = self.dismissed_id.lock().ok()?;
++        (dismissed_id.as_deref() != Some(selection.id.as_str())).then_some(selection)
++    }
++
++    pub(crate) fn dismiss(&self) -> bool {
++        let Some(selection) = self.snapshot() else {
++            return false;
++        };
++        self.dismiss_id(selection.id);
++        true
++    }
++
++    fn dismiss_id(&self, id: String) {
++        if let Ok(mut dismissed_id) = self.dismissed_id.lock() {
++            *dismissed_id = Some(id);
++        }
++    }
++}
++
++pub(crate) fn source() -> Option<&'static EditorSelectionSource> {
++    static SOURCE: OnceLock<Option<EditorSelectionSource>> = OnceLock::new();
++    SOURCE
++        .get_or_init(|| {
++            let path = PathBuf::from(std::env::var_os("AI_CODE_EDITOR_SELECTION_FILE")?);
++            path.is_absolute().then(|| EditorSelectionSource::new(path))
++        })
++        .as_ref()
++}
+diff --git a/codex-rs/tui/src/app/input.rs b/codex-rs/tui/src/app/input.rs
+--- a/codex-rs/tui/src/app/input.rs
++++ b/codex-rs/tui/src/app/input.rs
+@@ -731,6 +731,11 @@
+             return;
+         }
+ 
++        if self.chat_widget.dismiss_ai_code_editor_selection(key_event) {
++            self.reset_backtrack_state();
++            return;
++        }
++
+         if matches!(key_event.code, KeyCode::Esc)
+             && matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+         {
+diff --git a/codex-rs/tui/src/app/tests/key_chords.rs b/codex-rs/tui/src/app/tests/key_chords.rs
+--- a/codex-rs/tui/src/app/tests/key_chords.rs
++++ b/codex-rs/tui/src/app/tests/key_chords.rs
+@@ -1539,6 +1539,7 @@
+         }
+     }
+     let first_prompt = crate::chatwidget::UserMessage {
++        editor_selections: Vec::new(),
+         remote_image_urls: vec!["https://example.com/image.png".into()],
+         .."first prompt".into()
+     };
+diff --git a/codex-rs/tui/src/app/tests/side_chat_policy_tests.rs b/codex-rs/tui/src/app/tests/side_chat_policy_tests.rs
+--- a/codex-rs/tui/src/app/tests/side_chat_policy_tests.rs
++++ b/codex-rs/tui/src/app/tests/side_chat_policy_tests.rs
+@@ -113,6 +113,7 @@
+     let question = "Why is CI failing on Windows?";
+     let pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+     let image = crate::chatwidget::UserMessage {
++        editor_selections: Vec::new(),
+         remote_image_urls: vec![pixel.into()],
+         .."".into()
+     };
+diff --git a/codex-rs/tui/src/app/tests/transcript_selection.rs b/codex-rs/tui/src/app/tests/transcript_selection.rs
+--- a/codex-rs/tui/src/app/tests/transcript_selection.rs
++++ b/codex-rs/tui/src/app/tests/transcript_selection.rs
+@@ -107,6 +107,7 @@
+     .unwrap();
+     app.chat_widget
+         .restore_user_message_to_composer(UserMessage {
++            editor_selections: Vec::new(),
+             text: "draft prompt".to_owned(),
+             local_images: Vec::new(),
+             remote_image_urls: vec!["https://example.com/draft.png".to_owned()],
+diff --git a/codex-rs/tui/src/app/tests.rs b/codex-rs/tui/src/app/tests.rs
+--- a/codex-rs/tui/src/app/tests.rs
++++ b/codex-rs/tui/src/app/tests.rs
+@@ -11090,6 +11090,7 @@
+         thread_id: base_id,
+         nth_user_message: 1,
+         prompt: crate::chatwidget::UserMessage {
++            editor_selections: Vec::new(),
+             text: edited_text,
+             local_images: vec![crate::bottom_pane::LocalImageAttachment {
+                 placeholder: placeholder.to_string(),
+@@ -11951,6 +11952,7 @@
+             .is_some()
+     );
+     let prompt = crate::chatwidget::UserMessage {
++        editor_selections: Vec::new(),
+         text: "selected prompt [Image #1]".to_string(),
+         local_images: vec![crate::bottom_pane::LocalImageAttachment {
+             placeholder: "[Image #1]".to_string(),
+diff --git a/codex-rs/tui/src/app_backtrack.rs b/codex-rs/tui/src/app_backtrack.rs
+--- a/codex-rs/tui/src/app_backtrack.rs
++++ b/codex-rs/tui/src/app_backtrack.rs
+@@ -555,6 +555,7 @@
+             thread_id: base_id,
+             nth_user_message,
+             prompt: UserMessage {
++                editor_selections: Vec::new(),
+                 text: selected.message.clone(),
+                 local_images,
+                 remote_image_urls: selected.remote_image_urls.clone(),
+@@ -866,6 +867,7 @@
+ 
+     fn prompt(text: &str) -> UserMessage {
+         UserMessage {
++            editor_selections: Vec::new(),
+             text: text.to_string(),
+             local_images: Vec::new(),
+             remote_image_urls: Vec::new(),
+diff --git a/codex-rs/tui/src/app_command.rs b/codex-rs/tui/src/app_command.rs
+--- a/codex-rs/tui/src/app_command.rs
++++ b/codex-rs/tui/src/app_command.rs
+@@ -145,6 +145,10 @@
+         service_tier: Option<Option<String>>,
+         final_output_json_schema: Option<Value>,
+         collaboration_mode: Option<CollaborationMode>,
++        #[serde(skip_serializing)]
++        additional_context: Option<
++            std::collections::HashMap<String, codex_app_server_protocol::AdditionalContextEntry>,
++        >,
+     },
+     OverrideTurnContext {
+         cwd: Option<PathBuf>,
+@@ -269,7 +273,23 @@
+             service_tier,
+             final_output_json_schema,
+             collaboration_mode,
+-        }
++            additional_context: None,
++        }
++    }
++
++    pub(crate) fn with_additional_context(
++        mut self,
++        context: Option<
++            std::collections::HashMap<String, codex_app_server_protocol::AdditionalContextEntry>,
++        >,
++    ) -> Self {
++        if let Self::UserTurn {
++            additional_context, ..
++        } = &mut self
++        {
++            *additional_context = context;
++        }
++        self
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+diff --git a/codex-rs/tui/src/app_server_session/reasoning_defaults_tests.rs b/codex-rs/tui/src/app_server_session/reasoning_defaults_tests.rs
+--- a/codex-rs/tui/src/app_server_session/reasoning_defaults_tests.rs
++++ b/codex-rs/tui/src/app_server_session/reasoning_defaults_tests.rs
+@@ -154,6 +154,7 @@
+                     /*output_schema*/ None,
+                     /*cyber_access_program*/ None,
+                     /*cloud_selection*/ None,
++                    /*additional_context*/ None,
+                 )
+                 .await?;
+             tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 30), async {
+diff --git a/codex-rs/tui/src/app_server_session/user_message_submission.rs b/codex-rs/tui/src/app_server_session/user_message_submission.rs
+--- a/codex-rs/tui/src/app_server_session/user_message_submission.rs
++++ b/codex-rs/tui/src/app_server_session/user_message_submission.rs
+@@ -215,6 +215,7 @@
+             summary,
+             service_tier,
+             collaboration_mode,
++            additional_context,
+             ..
+         } = op
+         else {
+@@ -235,6 +236,7 @@
+                         turn_id.clone(),
+                         client_user_message_id.clone(),
+                         items.clone(),
++                        additional_context.clone(),
+                     )
+                     .await
+                 {
+@@ -299,6 +301,7 @@
+                 client_user_message_id: Some(client_user_message_id.clone()),
+                 input: items.clone(),
+                 output_schema: final_output_json_schema.clone(),
++                additional_context: additional_context.clone(),
+                 ..Default::default()
+             };
+             if let Some(selection) = &selection {
+@@ -351,6 +354,7 @@
+             final_output_json_schema.clone(),
+             program.map(Into::into),
+             selection.as_ref(),
++            additional_context.clone(),
+         )
+         .await
+         .map(|response| {
+diff --git a/codex-rs/tui/src/app_server_session/workspace_roots_tests.rs b/codex-rs/tui/src/app_server_session/workspace_roots_tests.rs
+--- a/codex-rs/tui/src/app_server_session/workspace_roots_tests.rs
++++ b/codex-rs/tui/src/app_server_session/workspace_roots_tests.rs
+@@ -167,6 +167,7 @@
+                         /*output_schema*/ None,
+                         /*cyber_access_program*/ None,
+                         /*cloud_selection*/ None,
++                        /*additional_context*/ None,
+                     )
+                     .await?;
+                 tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 30), async {
+diff --git a/codex-rs/tui/src/app_server_session.rs b/codex-rs/tui/src/app_server_session.rs
+--- a/codex-rs/tui/src/app_server_session.rs
++++ b/codex-rs/tui/src/app_server_session.rs
+@@ -1967,6 +1967,9 @@
+         output_schema: Option<serde_json::Value>,
+         cyber_access_program: Option<codex_app_server_protocol::CyberAccessProgram>,
+         cloud_selection: Option<&user_message_submission::CloudTurnSettings>,
++        additional_context: Option<
++            HashMap<String, codex_app_server_protocol::AdditionalContextEntry>,
++        >,
+     ) -> Result<TurnStartResponse> {
+         let mut params = TurnStartParams {
+             thread_id: thread_id.to_string(),
+@@ -1975,6 +1978,7 @@
+             input: items,
+             output_schema,
+             cyber_access_program,
++            additional_context,
+             ..TurnStartParams::default()
+         };
+         if self.thread_params_mode.settings_owner() == ThreadSettingsOwner::Client {
+@@ -2036,6 +2040,9 @@
+         turn_id: String,
+         client_user_message_id: String,
+         items: Vec<UserInput>,
++        additional_context: Option<
++            HashMap<String, codex_app_server_protocol::AdditionalContextEntry>,
++        >,
+     ) -> std::result::Result<TurnSteerResponse, TypedRequestError> {
+         let request_id = self.next_request_id();
+         self.request_handle
+@@ -2047,7 +2054,7 @@
+                     input: items,
+                     responsesapi_client_metadata: None,
+                     responsesapi_client_metadata_patch: None,
+-                    additional_context: None,
++                    additional_context,
+                     expected_turn_id: turn_id,
+                 },
+             })
+@@ -3978,6 +3985,7 @@
+                 Some(output_schema.clone()),
+                 Some(CyberAccessProgram::DaybreakBlue.into()),
+                 /*cloud_selection*/ None,
++                /*additional_context*/ None,
+             ),
+             async {
+                 let command = commands.recv().await.expect("cloud turn start");
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/ai_code.rs b/codex-rs/tui/src/bottom_pane/chat_composer/ai_code.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/ai_code.rs
+@@ -0,0 +1,319 @@
++use super::*;
++use crate::ai_code_editor_selection::EditorSelection;
++use crate::ai_code_editor_selection::source;
++
++#[derive(Default)]
++pub(super) struct AiCodeComposer {
++    next_prompt: Option<String>,
++    consumed_tab: bool,
++    restored_selections: Option<Vec<EditorSelection>>,
++    selection_label: std::cell::RefCell<Option<String>>,
++    selection_stamp: std::cell::Cell<Option<(std::time::SystemTime, u64)>>,
++    last_selection_poll: std::cell::Cell<Option<Instant>>,
++}
++
++impl AiCodeComposer {
++    fn selections(&self, live: impl FnOnce() -> Vec<EditorSelection>) -> Vec<EditorSelection> {
++        self.restored_selections.clone().unwrap_or_else(live)
++    }
++}
++
++impl ChatComposer {
++    pub(crate) fn enable_ai_code(&mut self) {
++        self.ai_code = Some(Box::<AiCodeComposer>::default());
++    }
++
++    pub(crate) fn offer_ai_code_next_prompt(&mut self, prompt: String) {
++        if !self.is_empty() || self.blocks_direct_input || self.is_in_paste_burst() {
++            return;
++        }
++        if let Some(ai_code) = &mut self.ai_code {
++            ai_code.next_prompt = Some(prompt);
++        }
++    }
++
++    pub(crate) fn clear_ai_code_next_prompt(&mut self) {
++        if let Some(ai_code) = &mut self.ai_code {
++            ai_code.next_prompt = None;
++        }
++    }
++
++    pub(super) fn visible_ai_code_next_prompt(&self) -> Option<&str> {
++        if self.popup_active()
++            || self.shortcut_overlay_visible()
++            || !self.has_focus
++            || !self.draft.input_enabled
++            || self.blocks_direct_input
++            || self.is_task_running
++            || self.queue_submissions
++            || self.is_in_paste_burst()
++            || !self.is_empty()
++        {
++            return None;
++        }
++        self.ai_code.as_ref()?.next_prompt.as_deref()
++    }
++
++    pub(super) fn handle_ai_code_tab_guard(&mut self, key: KeyEvent) -> bool {
++        let clears_guard =
++            self.is_empty() || (key.code == KeyCode::Enter && key.kind != KeyEventKind::Release);
++        let Some(ai_code) = &mut self.ai_code else {
++            return false;
++        };
++        if clears_guard {
++            ai_code.consumed_tab = false;
++        }
++        // ConPTY can report a release between consecutive Tabs. Keep this draft
++        // editable until Enter submits it or the user clears the field.
++        ai_code.consumed_tab && key.code == KeyCode::Tab && key.modifiers.is_empty()
++    }
++
++    pub(super) fn accept_ai_code_next_prompt(&mut self, key: KeyEvent) -> bool {
++        if key.code != KeyCode::Tab
++            || !key.modifiers.is_empty()
++            || key.kind != KeyEventKind::Press
++            || self.visible_ai_code_next_prompt().is_none()
++        {
++            return false;
++        }
++        let Some(ai_code) = &mut self.ai_code else {
++            return false;
++        };
++        let Some(prompt) = ai_code.next_prompt.take() else {
++            return false;
++        };
++        ai_code.consumed_tab = true;
++        let end = prompt.len();
++        self.draft.textarea.set_text_clearing_elements(&prompt);
++        self.draft.textarea.set_cursor(end);
++        self.sync_popups();
++        true
++    }
++
++    pub(crate) fn ai_code_editor_selections(&self) -> Vec<EditorSelection> {
++        let Some(ai_code) = &self.ai_code else {
++            return Vec::new();
++        };
++        ai_code.selections(|| {
++            source()
++                .and_then(|source| source.snapshot())
++                .into_iter()
++                .collect()
++        })
++    }
++
++    pub(crate) fn take_ai_code_editor_selections(&mut self) -> Vec<EditorSelection> {
++        if let Some(ai_code) = &mut self.ai_code
++            && let Some(restored) = ai_code.restored_selections.take()
++        {
++            ai_code.last_selection_poll.set(None);
++            return restored;
++        }
++        self.ai_code_editor_selections()
++    }
++
++    pub(crate) fn restored_ai_code_editor_selections(&self) -> Option<Vec<EditorSelection>> {
++        self.ai_code.as_ref()?.restored_selections.clone()
++    }
++
++    pub(crate) fn restore_ai_code_editor_selections(
++        &mut self,
++        selections: Option<Vec<EditorSelection>>,
++    ) {
++        if let Some(ai_code) = &mut self.ai_code {
++            ai_code.restored_selections = selections;
++            ai_code.last_selection_poll.set(None);
++        }
++    }
++
++    pub(crate) fn dismiss_ai_code_editor_selection(&mut self, key: KeyEvent) -> bool {
++        if !self.has_focus
++            || self.popup_active()
++            || self.shortcut_overlay_visible()
++            || !self.draft.input_enabled
++            || self.draft.is_bash_mode
++            || self.draft.textarea.mouse_selection_range().is_some()
++            || self.blocks_direct_input
++            || key.kind != KeyEventKind::Press
++            || !key.modifiers.is_empty()
++            || !(key.code == KeyCode::Esc
++                || key.code == KeyCode::Backspace && self.draft.textarea.cursor() == 0)
++        {
++            return false;
++        }
++        let Some(ai_code) = &mut self.ai_code else {
++            return false;
++        };
++        let dismissed = if let Some(restored) = ai_code.restored_selections.as_ref() {
++            if restored.is_empty() {
++                return false;
++            }
++            ai_code.restored_selections = None;
++            if let Some(source) = source() {
++                // Suppress the live selection that would replace the restored attachment.
++                source.dismiss();
++            }
++            true
++        } else {
++            source().is_some_and(|source| source.dismiss())
++        };
++        if dismissed {
++            ai_code.last_selection_poll.set(None);
++        }
++        dismissed
++    }
++
++    pub(super) fn ai_code_selection_label(
++        &self,
++        options: ComposerRenderOptions<'_>,
++    ) -> Option<String> {
++        const POLL_INTERVAL: Duration = Duration::from_millis(180);
++        let ai_code = self.ai_code.as_ref()?;
++        if options.is_dialog_backdrop
++            || options.unfocused
++            || self.draft.is_bash_mode
++            || !self.draft.input_enabled
++            || self.blocks_direct_input
++        {
++            return None;
++        }
++        let now = Instant::now();
++        let previous_poll = ai_code.last_selection_poll.get();
++        if previous_poll.is_none_or(|last| now.duration_since(last) >= POLL_INTERVAL) {
++            let live_stamp = source().and_then(|source| source.stamp());
++            if previous_poll.is_none() || ai_code.selection_stamp.get() != live_stamp {
++                let label = if let Some(selections) = &ai_code.restored_selections {
++                    selections.first().map(|selection| {
++                        let first = selection.label();
++                        if selections.len() == 1 {
++                            first
++                        } else {
++                            format!("{first} + {}", selections.len() - 1)
++                        }
++                    })
++                } else {
++                    source()
++                        .and_then(|source| source.snapshot())
++                        .map(|selection| selection.label())
++                };
++                *ai_code.selection_label.borrow_mut() = label;
++                ai_code.selection_stamp.set(live_stamp);
++            }
++            ai_code.last_selection_poll.set(Some(now));
++        }
++        if let Some(frame_requester) = &self.frame_requester {
++            let elapsed = ai_code
++                .last_selection_poll
++                .get()
++                .map_or(Duration::ZERO, |last| now.duration_since(last));
++            frame_requester.schedule_frame_in(POLL_INTERVAL.saturating_sub(elapsed));
++        }
++        ai_code.selection_label.borrow().clone()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pretty_assertions::assert_eq;
++    use tokio::sync::mpsc::unbounded_channel;
++
++    #[test]
++    fn ai_code_ghost_tab_stages_text_without_sending_even_when_tab_repeats() {
++        let (tx, _rx) = unbounded_channel();
++        let mut composer =
++            ChatComposer::new(true, AppEventSender::new(tx), false, String::new(), true);
++        composer.enable_ai_code();
++        composer.offer_ai_code_next_prompt("Run the focused tests".into());
++        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
++        assert_eq!(
++            composer.visible_ai_code_next_prompt(),
++            Some("Run the focused tests")
++        );
++        assert!(matches!(
++            composer.handle_key_event(tab),
++            (InputResult::None, true)
++        ));
++        assert_eq!(composer.draft.textarea.text(), "Run the focused tests");
++        let release =
++            KeyEvent::new_with_kind(KeyCode::Tab, KeyModifiers::NONE, KeyEventKind::Release);
++        assert!(matches!(
++            composer.handle_key_event(release),
++            (InputResult::None, false)
++        ));
++        assert!(matches!(
++            composer.handle_key_event(tab),
++            (InputResult::None, false)
++        ));
++        assert_eq!(composer.visible_ai_code_next_prompt(), None);
++        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
++        assert!(matches!(
++            composer.handle_key_event(enter),
++            (InputResult::Submitted { text, .. }, _) if text == "Run the focused tests"
++        ));
++    }
++
++    #[test]
++    fn ai_code_escape_clears_the_multiline_draft() {
++        let (tx, _rx) = unbounded_channel();
++        let mut composer =
++            ChatComposer::new(true, AppEventSender::new(tx), false, String::new(), true);
++        composer.enable_ai_code();
++        composer.set_text_content("First line\nSecond line".to_owned(), Vec::new(), Vec::new());
++
++        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
++        assert!(matches!(
++            composer.handle_key_event(esc),
++            (InputResult::None, true)
++        ));
++        assert!(composer.is_empty());
++    }
++
++    #[test]
++    fn ai_code_escape_and_backspace_detach_without_changing_the_draft() {
++        let (tx, _rx) = unbounded_channel();
++        let mut composer =
++            ChatComposer::new(true, AppEventSender::new(tx), false, String::new(), true);
++        composer.enable_ai_code();
++        let selection: EditorSelection = serde_json::from_str(
++            r#"{"id":"one","path":"src/File.kt","startLine":14,"endLine":27,"text":"code"}"#,
++        )
++        .expect("selection");
++        composer.set_text_content("Explain the code".to_owned(), Vec::new(), Vec::new());
++        composer.restore_ai_code_editor_selections(Some(vec![selection.clone()]));
++        composer.set_current_cursor("Explain the code".len());
++        let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
++        assert!(!composer.dismiss_ai_code_editor_selection(backspace));
++        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
++        assert!(composer.dismiss_ai_code_editor_selection(esc));
++        assert_eq!(composer.draft.textarea.text(), "Explain the code");
++
++        composer.restore_ai_code_editor_selections(Some(vec![selection]));
++        composer.set_current_cursor(0);
++        assert!(composer.dismiss_ai_code_editor_selection(backspace));
++        assert_eq!(composer.draft.textarea.text(), "Explain the code");
++    }
++
++    #[test]
++    fn ai_code_restored_empty_selection_never_falls_back_to_a_new_live_selection() {
++        let (tx, _rx) = unbounded_channel();
++        let mut composer =
++            ChatComposer::new(true, AppEventSender::new(tx), false, String::new(), true);
++        composer.enable_ai_code();
++        composer.restore_ai_code_editor_selections(Some(Vec::new()));
++        let live: EditorSelection = serde_json::from_str(
++            r#"{"id":"new","path":"src/File.kt","startLine":14,"endLine":27,"text":"code"}"#,
++        )
++        .expect("new selection");
++        let selected = |composer: &ChatComposer| {
++            composer
++                .ai_code
++                .as_ref()
++                .expect("active composer")
++                .selections(|| vec![live.clone()])
++        };
++        assert_eq!(selected(&composer), Vec::new());
++        assert!(composer.take_ai_code_editor_selections().is_empty());
++        assert_eq!(selected(&composer), vec![live.clone()]);
++    }
++}
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/composer_layout.rs b/codex-rs/tui/src/bottom_pane/chat_composer/composer_layout.rs
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/composer_layout.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/composer_layout.rs
+@@ -160,6 +160,13 @@
+             /*bottom*/ 1,
+             /*right*/ 1u16.saturating_add(options.textarea_right_reserve),
+         ));
++        let editor_selection = Rect {
++            height: u16::from(self.ai_code_selection_label(options).is_some())
++                .min(textarea_rect.height.saturating_sub(1)),
++            ..textarea_rect
++        };
++        textarea_rect.y = editor_selection.bottom();
++        textarea_rect.height -= editor_selection.height;
+         let remote_images_height = self
+             .attachments
+             .remote_image_lines()
+@@ -177,7 +184,7 @@
+         };
+         let thumbnails = Rect {
+             y: textarea_rect.y.saturating_add(consumed),
+-            height: thumbnail_height,
++            height: thumbnail_height.min(textarea_rect.height.saturating_sub(consumed)),
+             ..textarea_rect
+         };
+         let available = textarea_rect.height.saturating_sub(consumed);
+@@ -188,6 +195,7 @@
+             status,
+             composer: composer_rect,
+             remote_images: remote_images_rect,
++            editor_selection,
+             textarea: textarea_rect,
+             popup: popup_rect,
+             footer: footer_rect,
+@@ -259,6 +267,7 @@
+         let remote_images_separator = u16::from(remote_images_height > 0);
+         let input_height = [
+             self.draft.textarea.desired_height(inner_width),
++            u16::from(self.ai_code_selection_label(options).is_some()),
+             remote_images_height,
+             remote_images_separator,
+             2,
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/footer_state.rs b/codex-rs/tui/src/bottom_pane/chat_composer/footer_state.rs
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/footer_state.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/footer_state.rs
+@@ -48,6 +48,7 @@
+     pub(super) status: Rect,
+     pub(super) composer: Rect,
+     pub(super) remote_images: Rect,
++    pub(super) editor_selection: Rect,
+     pub(super) thumbnails: Rect,
+     pub(super) textarea: Rect,
+     pub(super) popup: Rect,
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs b/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs
+@@ -92,6 +92,9 @@
+     /// Classify an explicit paste before integrating text shared with the buffered key path.
+     pub fn handle_paste(&mut self, pasted: String) -> bool {
+         self.flush_pending_paste_burst();
++        if !pasted.is_empty() {
++            self.clear_ai_code_next_prompt();
++        }
+         if !self.draft.textarea.is_vim_enabled() {
+             self.finish_edit();
+         }
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer.rs b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+--- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+@@ -421,6 +421,7 @@
+ use codex_protocol::user_input::TextElement;
+ 
+ mod agents_navigation;
++mod ai_code;
+ mod attachment_state;
+ mod completion_target;
+ pub(super) mod composer_layout;
+@@ -655,6 +656,7 @@
+ }
+ 
+ pub(crate) struct ChatComposer {
++    ai_code: Option<Box<ai_code::AiCodeComposer>>,
+     draft: DraftState,
+     popups: PopupState,
+     pub(super) mention_usage: MentionUsage,
+@@ -801,6 +803,7 @@
+         let default_vim_normal_keymap = default_keymap.vim_normal.clone();
+ 
+         let mut this = Self {
++            ai_code: None,
+             draft: DraftState::new(),
+             popups: PopupState::default(),
+             mention_usage: MentionUsage::default(),
+@@ -1652,6 +1655,7 @@
+         mention_bindings: Vec<MentionBinding>,
+         shell_prefix: ShellPrefixHandling,
+     ) {
++        self.clear_ai_code_next_prompt();
+         if !self.sparkle.history_preview {
+             if local_image_paths.is_empty() {
+                 self.note_sparkle_replaced_text(&text);
+@@ -2072,12 +2076,18 @@
+         if !self.draft.input_enabled {
+             return (InputResult::None, false);
+         }
++        if self.handle_ai_code_tab_guard(key_event) {
++            return (InputResult::None, false);
++        }
+ 
+         if matches!(key_event.kind, KeyEventKind::Release) {
+             return (InputResult::None, false);
+         }
+ 
+         let is_char = matches!(key_event.code, KeyCode::Char(_));
++        if is_char {
++            self.clear_ai_code_next_prompt();
++        }
+         if !is_char {
+             if self.draft.skill_completion_space.is_some() && self.draft.paste_burst.is_active() {
+                 self.handle_paste_burst_flush(tokio::time::Instant::now().into_std());
+@@ -2104,6 +2114,14 @@
+         }
+         self.begin_composer_key_edit(key_event);
+         let result = self.handle_key_event_inner(key_event);
++        if !self.is_empty()
++            && !matches!(
++                result.0,
++                InputResult::Submitted { .. } | InputResult::Queued { .. }
++            )
++        {
++            self.clear_ai_code_next_prompt();
++        }
+         if !self.draft.textarea.is_vim_enabled() {
+             self.finish_edit();
+         }
+@@ -2135,6 +2153,9 @@
+         }
+ 
+         if self.handle_paste_tab(key_event, tokio::time::Instant::now().into_std()) {
++            return (InputResult::None, true);
++        }
++        if self.accept_ai_code_next_prompt(key_event) {
+             return (InputResult::None, true);
+         }
+ 
+@@ -3695,6 +3716,16 @@
+             self.draft.textarea.enter_vim_insert_mode();
+             return (InputResult::None, true);
+         }
++        if self.ai_code.is_some()
++            && self.has_focus
++            && !self.draft.is_bash_mode
++            && !self.draft.textarea.is_vim_enabled()
++            && self.draft.textarea.mouse_selection_range().is_none()
++            && key_hint::plain(KeyCode::Esc).is_press(key_event)
++            && self.clear_for_ctrl_c().is_some()
++        {
++            return (InputResult::None, true);
++        }
+         if key_event.code == KeyCode::Esc {
+             if self.is_empty() {
+                 let next_mode = esc_hint_mode(self.footer.mode, self.is_task_running);
+@@ -4741,6 +4772,7 @@
+             status,
+             composer: composer_rect,
+             remote_images: remote_images_rect,
++            editor_selection,
+             thumbnails,
+             textarea: textarea_rect,
+             popup: popup_rect,
+@@ -4935,6 +4967,11 @@
+                 &self.draft.textarea,
+             );
+         }
++        if !editor_selection.is_empty()
++            && let Some(label) = self.ai_code_selection_label(options)
++        {
++            Line::from(format!("[{label}]").cyan()).render(editor_selection, buf);
++        }
+         if !remote_images_rect.is_empty() {
+             let first = self
+                 .attachments
+@@ -5021,7 +5058,10 @@
+         }
+         if !options.unfocused && (!self.draft.input_enabled || textarea_is_empty) {
+             let text = if self.draft.input_enabled {
+-                self.placeholder_text.as_str().to_string()
++                self.visible_ai_code_next_prompt()
++                    .filter(|_| !options.is_dialog_backdrop)
++                    .map(|prompt| format!("{prompt}   [Tab]"))
++                    .unwrap_or_else(|| self.placeholder_text.clone())
+             } else {
+                 self.draft
+                     .input_disabled_placeholder
+diff --git a/codex-rs/tui/src/bottom_pane/mod.rs b/codex-rs/tui/src/bottom_pane/mod.rs
+--- a/codex-rs/tui/src/bottom_pane/mod.rs
++++ b/codex-rs/tui/src/bottom_pane/mod.rs
+@@ -137,13 +137,13 @@
+ pub(crate) use view_stack::CenteredView;
+ pub(crate) use view_stack::DialogOverlay;
+
+-#[derive(Clone, Debug, PartialEq, Eq)]
++#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+ pub(crate) struct LocalImageAttachment {
+     pub(crate) placeholder: String,
+     pub(crate) path: PathBuf,
+ }
+
+-#[derive(Clone, Debug, PartialEq, Eq)]
++#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+ pub(crate) struct MentionBinding {
+     /// Visible mention sigil (`$` or `@`).
+     pub(crate) sigil: char,
+@@ -404,6 +404,9 @@
+             disable_paste_burst,
+             composer_config,
+         );
++        if crate::ai_code_editor_selection::source().is_some() {
++            composer.enable_ai_code();
++        }
+         composer.set_frame_requester(frame_requester.clone());
+         let keymap = RuntimeKeymap::defaults();
+         composer.set_keymap_bindings(&keymap);
+@@ -1988,6 +1991,52 @@
+     /// running and some are not.
+     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
+         self.can_launch_external_editor()
++    }
++
++    pub(crate) fn offer_ai_code_next_prompt(&mut self, prompt: String) {
++        self.composer.offer_ai_code_next_prompt(prompt);
++        self.request_redraw();
++    }
++
++    pub(crate) fn clear_ai_code_next_prompt(&mut self) {
++        self.composer.clear_ai_code_next_prompt();
++    }
++
++    pub(crate) fn dismiss_ai_code_editor_selection(&mut self, key: KeyEvent) -> bool {
++        if self.no_modal_or_popup_active()
++            && self.inline_banner.is_none()
++            && self.composer.dismiss_ai_code_editor_selection(key)
++        {
++            self.request_redraw();
++            true
++        } else {
++            false
++        }
++    }
++
++    pub(crate) fn ai_code_editor_selections(
++        &self,
++    ) -> Vec<crate::ai_code_editor_selection::EditorSelection> {
++        self.composer.ai_code_editor_selections()
++    }
++
++    pub(crate) fn take_ai_code_editor_selections(
++        &mut self,
++    ) -> Vec<crate::ai_code_editor_selection::EditorSelection> {
++        self.composer.take_ai_code_editor_selections()
++    }
++
++    pub(crate) fn restored_ai_code_editor_selections(
++        &self,
++    ) -> Option<Vec<crate::ai_code_editor_selection::EditorSelection>> {
++        self.composer.restored_ai_code_editor_selections()
++    }
++
++    pub(crate) fn restore_ai_code_editor_selections(
++        &mut self,
++        selections: Option<Vec<crate::ai_code_editor_selection::EditorSelection>>,
++    ) {
++        self.composer.restore_ai_code_editor_selections(selections);
+     }
+ 
+     pub(crate) fn clear_composer_selection(&mut self) {
+diff --git a/codex-rs/tui/src/chatwidget/ai_code_prompt.rs b/codex-rs/tui/src/chatwidget/ai_code_prompt.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/tui/src/chatwidget/ai_code_prompt.rs
+@@ -0,0 +1,258 @@
++//! Separates optional AI Code composer metadata from assistant output.
++
++use std::collections::HashMap;
++
++const OPEN: &str = "<ai_code_next_prompt>";
++const CLOSE: &str = "</ai_code_next_prompt>";
++const MAX_PROMPT_CHARS: usize = 400;
++
++#[derive(Default)]
++pub(super) struct PromptStream {
++    items: HashMap<(String, String), StreamedItem>,
++    active_turn: Option<String>,
++    suggestion: Option<String>,
++}
++
++struct StreamedItem {
++    marker_prefix: Option<usize>,
++    hiding_footer: bool,
++}
++
++impl Default for StreamedItem {
++    fn default() -> Self {
++        Self {
++            marker_prefix: Some(0),
++            hiding_footer: false,
++        }
++    }
++}
++
++impl PromptStream {
++    pub(super) fn filter_delta(&mut self, turn: &str, item: &str, delta: &str) -> String {
++        let stream = self
++            .items
++            .entry((turn.to_owned(), item.to_owned()))
++            .or_default();
++        if stream.hiding_footer {
++            return String::new();
++        }
++        let mut visible = String::with_capacity(delta.len());
++        for character in delta.chars() {
++            if let Some(prefix) = stream.marker_prefix {
++                if character == char::from(OPEN.as_bytes()[prefix]) {
++                    if prefix + 1 == OPEN.len() {
++                        // Item completion supplies the authoritative answer, including any ordinary
++                        // text after a misplaced marker. Never stream part of the reserved footer.
++                        stream.hiding_footer = true;
++                        break;
++                    }
++                    stream.marker_prefix = Some(prefix + 1);
++                    continue;
++                }
++                visible.push_str(&OPEN[..prefix]);
++            }
++            visible.push(character);
++            stream.marker_prefix = (character == '\n').then_some(0);
++        }
++        visible
++    }
++
++    pub(super) fn begin_turn(&mut self, turn: &str) {
++        if self.active_turn.as_deref() != Some(turn) {
++            self.active_turn = Some(turn.to_owned());
++            self.suggestion = None;
++            self.items.clear();
++        }
++    }
++
++    pub(super) fn record_final(&mut self, turn: &str, suggestion: Option<String>, replay: bool) {
++        if !replay && self.active_turn.as_deref() == Some(turn) {
++            self.suggestion = suggestion;
++        }
++    }
++
++    pub(super) fn finish_turn(&mut self, turn: &str, success: bool) -> Option<String> {
++        if self.active_turn.as_deref() != Some(turn) {
++            return None;
++        }
++        self.active_turn = None;
++        self.items.clear();
++        self.suggestion.take().filter(|_| success)
++    }
++}
++
++pub(super) struct Footer {
++    pub(super) visible: String,
++    pub(super) suggestion: Option<String>,
++}
++
++pub(super) fn separate_footer(text: &str) -> Option<Footer> {
++    let (prefix, mut footer_body) = split_open(text)?;
++    let mut visible = prefix.to_owned();
++    let mut suggestion = None;
++    let mut first_footer = true;
++
++    while let Some((payload, after)) = footer_body.split_once(CLOSE) {
++        if after.trim().is_empty() {
++            if first_footer {
++                suggestion = valid_suggestion(payload);
++            }
++            break;
++        }
++        let after = match after.split_once('\n') {
++            Some((end_of_marker_line, rest)) if end_of_marker_line.trim().is_empty() => rest,
++            _ => after,
++        };
++        let Some((ordinary_text, next_footer_body)) = split_open(after) else {
++            visible.push_str(after);
++            break;
++        };
++        visible.push_str(ordinary_text);
++        first_footer = false;
++        footer_body = next_footer_body;
++    }
++    Some(Footer {
++        visible,
++        suggestion,
++    })
++}
++
++fn split_open(text: &str) -> Option<(&str, &str)> {
++    let (position, _) = text
++        .match_indices(OPEN)
++        .find(|(position, _)| *position == 0 || text.as_bytes()[*position - 1] == b'\n')?;
++    Some((&text[..position], &text[position + OPEN.len()..]))
++}
++
++fn valid_suggestion(payload: &str) -> Option<String> {
++    let trimmed = payload.trim();
++    if trimmed.is_empty() || trimmed.starts_with(['/', '!']) {
++        return None;
++    }
++    if payload.chars().take(MAX_PROMPT_CHARS + 1).count() > MAX_PROMPT_CHARS
++        || payload.chars().any(|character| {
++            character.is_control()
++                || matches!(
++                    character,
++                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
++                )
++        })
++    {
++        return None;
++    }
++    Some(trimmed.to_owned())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn split_stream_keeps_the_footer_hidden_at_every_chunk_boundary() {
++        let message = format!("Done.\n{OPEN}Добавь тесты{CLOSE}\n");
++        for (offset, _) in message.char_indices() {
++            let mut stream = PromptStream::default();
++            let mut visible = stream.filter_delta("turn", "item", &message[..offset]);
++            visible.push_str(&stream.filter_delta("turn", "item", &message[offset..]));
++            assert_eq!(visible, "Done.\n", "split at {offset}");
++        }
++        let result = separate_footer(&message).unwrap();
++        assert_eq!(result.visible, "Done.\n");
++        assert_eq!(result.suggestion.as_deref(), Some("Добавь тесты"));
++    }
++
++    #[test]
++    fn false_prefix_and_inline_markup_do_not_change_the_stream() {
++        let mut stream = PromptStream::default();
++        assert_eq!(
++            stream.filter_delta("turn", "item", "Keep.\n<ai_code"),
++            "Keep.\n",
++        );
++        let ordinary = format!("_foo> and `{OPEN}` and `<xml>`\n");
++        assert_eq!(
++            stream.filter_delta("turn", "item", &ordinary),
++            format!("<ai_code{ordinary}"),
++        );
++        assert!(separate_footer(&ordinary).is_none());
++    }
++
++    #[test]
++    fn interleaved_items_keep_their_own_partial_marker() {
++        let mut stream = PromptStream::default();
++        assert_eq!(
++            stream.filter_delta("turn", "first", "Done.\n<ai_code_"),
++            "Done.\n",
++        );
++        assert_eq!(
++            stream.filter_delta("turn", "second", "Another response"),
++            "Another response",
++        );
++        let rest = format!("next_prompt>Hidden{CLOSE}");
++        assert!(stream.filter_delta("turn", "first", &rest).is_empty());
++    }
++
++    #[test]
++    fn malformed_or_unsafe_footers_are_hidden_without_offering_text() {
++        let too_long = "ф".repeat(401);
++        for payload in [
++            "",
++            "do\nthis",
++            "do\rthis",
++            "do\u{1b}this",
++            "do\u{2028}this",
++            "do\u{202e}this",
++            " /quit",
++            "!echo shell",
++            &too_long,
++        ] {
++            let result = separate_footer(&format!("Done.\n{OPEN}{payload}{CLOSE}")).unwrap();
++            assert_eq!(result.visible, "Done.\n");
++            assert_eq!(result.suggestion, None, "payload {payload:?}");
++        }
++        let unclosed = separate_footer(&format!("Done.\n{OPEN}Unclosed")).unwrap();
++        assert_eq!(unclosed.visible, "Done.\n");
++        assert_eq!(unclosed.suggestion, None);
++    }
++
++    #[test]
++    fn completed_message_keeps_ordinary_text_after_a_nonfinal_footer() {
++        let message = format!("First.\n{OPEN}example{CLOSE}\nLater.\n{OPEN}Another{CLOSE}");
++        let result = separate_footer(&message).unwrap();
++        assert_eq!(result.visible, "First.\nLater.\n");
++        assert_eq!(result.suggestion, None);
++    }
++
++    #[test]
++    fn replayed_failed_and_stale_turns_cannot_offer_suggestions() {
++        let mut stream = PromptStream::default();
++        let from_history = separate_footer(&format!("Old answer\n{OPEN}Old{CLOSE}")).unwrap();
++        stream.begin_turn("old");
++        stream.record_final("old", from_history.suggestion, /*replay*/ true);
++        assert_eq!(stream.finish_turn("old", /*success*/ true), None);
++
++        stream.begin_turn("failed");
++        stream.record_final("failed", Some("Never show".to_owned()), /*replay*/ false);
++        assert_eq!(stream.finish_turn("failed", /*success*/ false), None);
++
++        stream.begin_turn("interrupted");
++        stream.record_final("interrupted", Some("Obsolete".to_owned()), /*replay*/ false);
++        stream.begin_turn("current");
++        stream.record_final("interrupted", Some("Old event".to_owned()), /*replay*/ false);
++        stream.record_final("current", Some("Go on".to_owned()), /*replay*/ false);
++        assert_eq!(stream.finish_turn("interrupted", /*success*/ true), None);
++        assert_eq!(
++            stream.finish_turn("current", /*success*/ true).as_deref(),
++            Some("Go on"),
++        );
++        assert_eq!(stream.finish_turn("current", /*success*/ true), None);
++    }
++
++    #[test]
++    fn a_later_final_answer_replaces_an_earlier_candidate() {
++        let mut stream = PromptStream::default();
++        stream.begin_turn("turn");
++        stream.record_final("turn", Some("Obsolete".to_owned()), /*replay*/ false);
++        stream.record_final("turn", None, /*replay*/ false);
++        assert_eq!(stream.finish_turn("turn", /*success*/ true), None);
++    }
++}
+diff --git a/codex-rs/tui/src/chatwidget/constructor.rs b/codex-rs/tui/src/chatwidget/constructor.rs
+--- a/codex-rs/tui/src/chatwidget/constructor.rs
++++ b/codex-rs/tui/src/chatwidget/constructor.rs
+@@ -203,6 +203,9 @@
+             add_credits_nudge_email_in_flight: None,
+             adaptive_chunking: AdaptiveChunkingPolicy::default(),
+             stream_controller: None,
++            ai_code_prompt_stream: std::env::var_os("AI_CODE_EDITOR_SELECTION_FILE")
++                .filter(|path| std::path::Path::new(path).is_absolute())
++                .map(|_| ai_code_prompt::PromptStream::default()),
+             plan_stream_controller: None,
+             pending_stream_consolidations: 0,
+             pending_clipboard: None,
+diff --git a/codex-rs/tui/src/chatwidget/input_flow.rs b/codex-rs/tui/src/chatwidget/input_flow.rs
+--- a/codex-rs/tui/src/chatwidget/input_flow.rs
++++ b/codex-rs/tui/src/chatwidget/input_flow.rs
+@@ -12,6 +12,20 @@
+ use crate::bottom_pane::slash_commands::find_slash_command;
+ 
+ impl ChatWidget {
++    pub(super) fn offer_ai_code_next_prompt(&mut self, prompt: String) {
++        if !self.is_user_turn_pending_or_running() && !self.has_queued_follow_up_messages() {
++            self.bottom_pane.offer_ai_code_next_prompt(prompt);
++        }
++    }
++
++    pub(super) fn clear_ai_code_next_prompt(&mut self) {
++        self.bottom_pane.clear_ai_code_next_prompt();
++    }
++
++    pub(crate) fn dismiss_ai_code_editor_selection(&mut self, key: KeyEvent) -> bool {
++        self.bottom_pane.dismiss_ai_code_editor_selection(key)
++    }
++
+     pub(crate) fn set_parent_owned_thread(&mut self) {
+         self.cancel_image_submission();
+         self.blocks_direct_input = true;
+@@ -52,7 +66,8 @@
+                 text,
+                 text_elements,
+             } => {
+-                let user_message = self.user_message_from_submission(text, text_elements);
++                let user_message =
++                    self.capture_editor_selection_for_submission(text, text_elements);
+                 if user_message.text.is_empty()
+                     && user_message.local_images.is_empty()
+                     && user_message.remote_image_urls.is_empty()
+@@ -96,7 +111,8 @@
+                 action,
+                 pending_pastes,
+             } => {
+-                let user_message = self.user_message_from_submission(text, text_elements);
++                let user_message =
++                    self.capture_editor_selection_for_submission(text, text_elements);
+                 if self.queue_user_message_with_options(user_message, action, pending_pastes) {
+                     self.app_event_tx.send(AppEvent::FollowTranscript);
+                 }
+@@ -122,6 +138,18 @@
+         if had_modal_or_popup && self.bottom_pane.no_modal_or_popup_active() {
+             self.maybe_send_next_queued_input();
+         }
++    }
++
++    fn capture_editor_selection_for_submission(
++        &mut self,
++        text: String,
++        text_elements: Vec<TextElement>,
++    ) -> UserMessage {
++        let mut message = self.user_message_from_submission(text, text_elements);
++        if !message.text.starts_with('!') {
++            message.editor_selections = self.bottom_pane.take_ai_code_editor_selections();
++        }
++        message
+     }
+ 
+     pub(super) fn defer_input_until_settings_applied(&mut self) {
+@@ -424,6 +452,7 @@
+         self.set_collaboration_mask_from_user_action(collaboration_mode);
+         let should_queue = self.is_plan_streaming_in_tui();
+         let user_message = UserMessage {
++            editor_selections: Vec::new(),
+             text,
+             local_images: Vec::new(),
+             remote_image_urls: Vec::new(),
+diff --git a/codex-rs/tui/src/chatwidget/input_restore.rs b/codex-rs/tui/src/chatwidget/input_restore.rs
+--- a/codex-rs/tui/src/chatwidget/input_restore.rs
++++ b/codex-rs/tui/src/chatwidget/input_restore.rs
+@@ -35,6 +35,46 @@
+         draft
+     }
+
++    pub(crate) fn capture_restart_draft(&mut self) -> crate::ai_code_draft::RestartDraft {
++        let draft = self.composer_draft_snapshot();
++        crate::ai_code_draft::RestartDraft {
++            text: draft.text,
++            cursor: draft.cursor,
++            shell_mode: draft.shell_mode,
++            vim_normal_mode: draft.vim_normal_mode,
++            text_elements: draft.text_elements,
++            local_images: draft.local_images,
++            remote_image_urls: draft.remote_image_urls,
++            mention_bindings: draft.mention_bindings,
++            pending_pastes: draft.pending_pastes,
++            editor_selections: self.bottom_pane.ai_code_editor_selections(),
++        }
++    }
++
++    pub(crate) fn can_restore_restart_draft(&self) -> bool {
++        self.is_session_configured()
++            && !self.has_active_view()
++            && !self.has_pending_protected_request()
++            && self.bottom_pane.composer_input_enabled()
++    }
++
++    pub(crate) fn restore_restart_draft(&mut self, draft: crate::ai_code_draft::RestartDraft) {
++        self.restore_composer_state(ThreadComposerState {
++            editor_selections: Some(draft.editor_selections),
++            text: draft.text,
++            shell_mode: draft.shell_mode,
++            local_images: draft.local_images,
++            remote_image_urls: draft.remote_image_urls,
++            text_elements: draft.text_elements,
++            mention_bindings: draft.mention_bindings,
++            pending_pastes: draft.pending_pastes,
++        });
++        if draft.vim_normal_mode {
++            self.bottom_pane.set_vim_enabled(/*enabled*/ true);
++        }
++        self.bottom_pane.set_composer_cursor(draft.cursor);
++    }
++
+     /// Continue an active Cloud-switch draft without undoing an accepted Vim Escape.
+     pub(crate) fn restore_cloud_switch_draft(&mut self, draft: ComposerDraftSnapshot) {
+         let continue_vim_normal_mode = draft.vim_normal_mode;
+@@ -50,7 +90,9 @@
+             .inherit_startup_sparkle(draft.sparkle_draft);
+         let existing_draft = self.bottom_pane.composer_draft_snapshot();
+         let existing_cursor = existing_draft.cursor;
++        let existing_editor_selections = self.bottom_pane.restored_ai_code_editor_selections();
+         let existing_message = UserMessage {
++            editor_selections: Vec::new(),
+             text: existing_draft.text,
+             text_elements: existing_draft.text_elements,
+             local_images: existing_draft.local_images,
+@@ -61,6 +103,7 @@
+             !self.bottom_pane.composer_is_empty() || !existing_draft.pending_pastes.is_empty();
+ 
+         let startup_message = UserMessage {
++            editor_selections: Vec::new(),
+             text: draft.text,
+             text_elements: draft.text_elements,
+             local_images: draft.local_images,
+@@ -102,13 +145,12 @@
+                     .saturating_sub(original_end)
+             });
+             pending_pastes.extend(startup_pending_pastes);
+-            self.restore_composer_state_with_shell_mode(
+-                Self::composer_state_from_user_message(
+-                    merge_user_messages(vec![existing_message, startup_message]),
+-                    pending_pastes,
+-                ),
+-                existing_draft.shell_mode,
+-            );
++            let mut composer = Self::composer_state_from_user_message(
++                merge_user_messages(vec![existing_message, startup_message]),
++                pending_pastes,
++            );
++            composer.editor_selections = existing_editor_selections;
++            self.restore_composer_state_with_shell_mode(composer, existing_draft.shell_mode);
+             startup_offset
+                 .saturating_add(draft.cursor)
+                 .saturating_add(cursor_adjustment)
+@@ -116,7 +158,10 @@
+             existing_cursor
+         } else {
+             self.restore_composer_state_with_shell_mode(
+-                Self::composer_state_from_user_message(startup_message, draft.pending_pastes),
++                ThreadComposerState {
++                    editor_selections: None,
++                    ..Self::composer_state_from_user_message(startup_message, draft.pending_pastes)
++                },
+                 draft.shell_mode,
+             );
+             draft.cursor
+@@ -563,6 +608,7 @@
+         let composer = self.bottom_pane.composer_draft_snapshot();
+         let composer_pending_pastes = composer.pending_pastes;
+         let existing_message = UserMessage {
++            editor_selections: self.bottom_pane.ai_code_editor_selections(),
+             text: composer.text,
+             text_elements: composer.text_elements,
+             local_images: composer.local_images,
+@@ -647,6 +693,7 @@
+         let draft = self.bottom_pane.composer_draft_snapshot();
+         let pending_pastes = draft.pending_pastes;
+         let draft_message = UserMessage {
++            editor_selections: self.bottom_pane.ai_code_editor_selections(),
+             text: draft.text,
+             text_elements: draft.text_elements,
+             local_images: draft.local_images,
+@@ -677,6 +724,7 @@
+         shell_mode: Option<bool>,
+     ) {
+         let ThreadComposerState {
++            editor_selections,
+             text,
+             shell_mode: _,
+             local_images,
+@@ -699,6 +747,8 @@
+             },
+         );
+         self.bottom_pane.set_composer_pending_pastes(pending_pastes);
++        self.bottom_pane
++            .restore_ai_code_editor_selections(editor_selections);
+     }
+ 
+     fn composer_state_from_user_message(
+@@ -706,6 +756,7 @@
+         pending_pastes: Vec<(String, String)>,
+     ) -> ThreadComposerState {
+         let UserMessage {
++            editor_selections,
+             text,
+             local_images,
+             remote_image_urls,
+@@ -713,6 +764,7 @@
+             mention_bindings,
+         } = user_message;
+         ThreadComposerState {
++            editor_selections: Some(editor_selections),
+             text,
+             shell_mode: None,
+             local_images,
+@@ -727,6 +779,7 @@
+         self.cancel_image_submission();
+         let draft = self.bottom_pane.composer_recovery_snapshot();
+         let composer = ThreadComposerState {
++            editor_selections: self.bottom_pane.restored_ai_code_editor_selections(),
+             text: draft.text,
+             // A disabled shell composer also treats a leading bang literally.
+             shell_mode: Some(draft.shell_mode.unwrap_or(false)),
+diff --git a/codex-rs/tui/src/chatwidget/input_submission.rs b/codex-rs/tui/src/chatwidget/input_submission.rs
+--- a/codex-rs/tui/src/chatwidget/input_submission.rs
++++ b/codex-rs/tui/src/chatwidget/input_submission.rs
+@@ -27,6 +27,7 @@
+             .take_recent_submission_images_with_placeholders();
+         let remote_image_urls = self.take_remote_image_urls();
+         UserMessage {
++            editor_selections: Vec::new(),
+             text,
+             local_images,
+             remote_image_urls,
+@@ -238,6 +239,7 @@
+             && !self.current_model_supports_images()
+         {
+             let UserMessage {
++                editor_selections,
+                 text,
+                 text_elements,
+                 local_images,
+@@ -250,10 +252,12 @@
+                 local_images,
+                 mention_bindings,
+                 remote_image_urls,
++                editor_selections,
+             );
+             return (false, None);
+         }
+         let UserMessage {
++            editor_selections,
+             text,
+             local_images,
+             remote_image_urls,
+@@ -291,6 +295,7 @@
+         } else if self.snapshot_local_images && !local_images.is_empty() {
+             self.prepare_image_submission(
+                 UserMessage {
++                    editor_selections,
+                     text,
+                     local_images,
+                     remote_image_urls,
+@@ -461,6 +466,7 @@
+             );
+             self.restore_user_message_to_composer(user_message_for_restore(
+                 UserMessage {
++                    editor_selections,
+                     text,
+                     local_images,
+                     remote_image_urls,
+@@ -491,6 +497,7 @@
+             admitted_turn_id: None,
+             optimistically_rendered: false,
+             user_message: UserMessage {
++                editor_selections: editor_selections.clone(),
+                 text: text.clone(),
+                 local_images: local_images.clone(),
+                 remote_image_urls: remote_image_urls.clone(),
+@@ -521,8 +528,12 @@
+             service_tier,
+             /*final_output_json_schema*/ None,
+             collaboration_mode,
+-        );
++        )
++        .with_additional_context(crate::ai_code_editor_selection::submission_context(
++            &editor_selections,
++        ));
+         let submitted_message = UserMessage {
++            editor_selections,
+             text,
+             local_images,
+             remote_image_urls,
+@@ -642,9 +653,11 @@
+         local_images: Vec<LocalImageAttachment>,
+         mention_bindings: Vec<MentionBinding>,
+         remote_image_urls: Vec<String>,
++        editor_selections: Vec<crate::ai_code_editor_selection::EditorSelection>,
+     ) {
+         // Preserve the user's composed payload so they can retry after changing models.
+         self.restore_user_message_to_composer(UserMessage {
++            editor_selections,
+             text,
+             text_elements,
+             local_images,
+diff --git a/codex-rs/tui/src/chatwidget/protocol.rs b/codex-rs/tui/src/chatwidget/protocol.rs
+--- a/codex-rs/tui/src/chatwidget/protocol.rs
++++ b/codex-rs/tui/src/chatwidget/protocol.rs
+@@ -12,6 +12,15 @@
+         {
+             self.flush_answer_stream_with_separator();
+         }
++        let delta = if let Some(stream) = &mut self.ai_code_prompt_stream {
++            let visible = stream.filter_delta(&key.0, &key.1, &delta);
++            if visible.is_empty() {
++                return;
++            }
++            visible
++        } else {
++            delta
++        };
+         self.transcript.active_streamed_agent_message = Some(key);
+         self.on_agent_message_delta(delta);
+     }
+@@ -117,6 +126,10 @@
+                     self.anchor_realtime_transcripts_before_turn(&notification.turn.id);
+                 }
+                 if replay_kind.is_none() {
++                    if let Some(stream) = &mut self.ai_code_prompt_stream {
++                        stream.begin_turn(&notification.turn.id);
++                        self.clear_ai_code_next_prompt();
++                    }
+                     self.clear_misalignment_for_new_turn(
+                         &notification.turn.id,
+                         MisalignmentTurnSource::ServerNotification,
+@@ -520,11 +533,25 @@
+                 self.last_non_retry_error = None;
+                 self.flush_generated_images(&notification.turn.id);
+                 let completion = self.completion_cell(&notification.turn, replay_kind);
+-                self.on_task_complete(
+-                    last_agent_message.map(|(_, text)| text.to_owned()),
+-                    completion,
+-                    replay_kind.is_some(),
+-                );
++                let last_agent_text = last_agent_message.map(|(_, text)| {
++                    if let Some(prompt_stream) = &mut self.ai_code_prompt_stream {
++                        let footer = ai_code_prompt::separate_footer(text);
++                        if live_turn {
++                            let suggestion =
++                                footer.as_ref().and_then(|footer| footer.suggestion.clone());
++                            prompt_stream.record_final(
++                                &notification.turn.id,
++                                suggestion,
++                                /*replay*/ false,
++                            );
++                        }
++                        if let Some(footer) = footer {
++                            return footer.visible;
++                        }
++                    }
++                    text.to_owned()
++                });
++                self.on_task_complete(last_agent_text, completion, replay_kind.is_some());
+             }
+             TurnStatus::Interrupted => {
+                 if replay_kind.is_none() {
+@@ -596,6 +623,16 @@
+         if replay_kind.is_none() {
+             self.finish_realtime_turn(&notification.turn.id);
+         }
++        if live_turn
++            && notification.turn.status != TurnStatus::InProgress
++            && let Some(stream) = &mut self.ai_code_prompt_stream
++            && let Some(suggestion) = stream.finish_turn(
++                &notification.turn.id,
++                notification.turn.status == TurnStatus::Completed,
++            )
++        {
++            self.offer_ai_code_next_prompt(suggestion);
++        }
+         self.thread_usage.replaying_turn_completion = was_replaying_turn_completion;
+     }
+ 
+diff --git a/codex-rs/tui/src/chatwidget/questions.rs b/codex-rs/tui/src/chatwidget/questions.rs
+--- a/codex-rs/tui/src/chatwidget/questions.rs
++++ b/codex-rs/tui/src/chatwidget/questions.rs
+@@ -177,6 +177,7 @@
+                 } else if self.bottom_pane.composer_draft_snapshot() != main {
+                     let cursor = main.cursor;
+                     self.restore_composer_state(ThreadComposerState {
++                        editor_selections: None,
+                         text: main.text,
+                         shell_mode: None,
+                         text_elements: main.text_elements,
+diff --git a/codex-rs/tui/src/chatwidget/replay.rs b/codex-rs/tui/src/chatwidget/replay.rs
+--- a/codex-rs/tui/src/chatwidget/replay.rs
++++ b/codex-rs/tui/src/chatwidget/replay.rs
+@@ -362,6 +362,16 @@
+                 questions,
+                 ..
+             } => {
++                let text = if let Some(stream) = &mut self.ai_code_prompt_stream {
++                    let footer = ai_code_prompt::separate_footer(&text);
++                    if matches!(phase, Some(MessagePhase::FinalAnswer) | None) {
++                        let suggestion = footer.as_ref().and_then(|footer| footer.suggestion.clone());
++                        stream.record_final(&turn_id, suggestion, from_replay);
++                    }
++                    footer.map_or(text, |footer| footer.visible)
++                } else {
++                    text
++                };
+                 if self.complete_realtime_delegated_agent_item(
+                     &turn_id,
+                     &ThreadItemPayload::AgentMessage {
+diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -777,6 +777,7 @@
+             mention_bindings = self.bottom_pane.take_recent_submission_mention_bindings();
+         }
+         UserMessage {
++            editor_selections: Vec::new(),
+             text: args,
+             local_images,
+             remote_image_urls,
+@@ -1105,6 +1106,7 @@
+                             .collect();
+                         self.queue_user_message_with_options(
+                             UserMessage {
++                                editor_selections: Vec::new(),
+                                 text: format!("{GOAL_PREFIX}{}", draft.objective),
+                                 local_images: draft.local_images,
+                                 remote_image_urls: draft.remote_image_urls,
+@@ -1189,6 +1191,7 @@
+             ..
+         } = queued_message;
+         let UserMessage {
++            editor_selections,
+             text,
+             local_images,
+             remote_image_urls,
+@@ -1197,6 +1200,7 @@
+         } = user_message;
+         let Some((name, rest, rest_offset)) = parse_slash_name(&text) else {
+             self.submit_user_message(UserMessage {
++                editor_selections,
+                 text,
+                 local_images,
+                 remote_image_urls,
+@@ -1208,6 +1212,7 @@
+ 
+         if name.contains('/') {
+             self.submit_user_message(UserMessage {
++                editor_selections,
+                 text,
+                 local_images,
+                 remote_image_urls,
+@@ -1245,6 +1250,7 @@
+ 
+         if !command.supports_inline_args() {
+             self.submit_user_message(UserMessage {
++                editor_selections,
+                 text,
+                 local_images,
+                 remote_image_urls,
+@@ -1255,6 +1261,7 @@
+         }
+         let SlashCommandItem::Builtin(cmd) = command else {
+             self.submit_user_message(UserMessage {
++                editor_selections,
+                 text,
+                 local_images,
+                 remote_image_urls,
+diff --git a/codex-rs/tui/src/chatwidget/tests/app_server.rs b/codex-rs/tui/src/chatwidget/tests/app_server.rs
+--- a/codex-rs/tui/src/chatwidget/tests/app_server.rs
++++ b/codex-rs/tui/src/chatwidget/tests/app_server.rs
+@@ -1114,6 +1114,32 @@
+     assert_eq!(
+         chat.transcript.last_completed_agent_message,
+         Some(("turn-1".to_string(), "msg-1".to_string()))
++    );
++}
++
++#[tokio::test]
++async fn ai_code_prompt_footer_stays_out_of_replayed_transcript_and_copy_source() {
++    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
++    chat.ai_code_prompt_stream = Some(ai_code_prompt::PromptStream::default());
++
++    replay_agent_message(
++        &mut chat,
++        "msg-1",
++        "The change is implemented.\n<ai_code_next_prompt>Add the tests</ai_code_next_prompt>",
++        ReplayKind::ResumeInitialMessages,
++    );
++
++    let cells = drain_insert_history_transcript(&mut rx);
++    let transcript = cells
++        .iter()
++        .map(|lines| lines_to_single_string(lines))
++        .collect::<String>();
++    assert!(transcript.contains("The change is implemented."));
++    assert!(!transcript.contains("ai_code_next_prompt"));
++    assert!(!transcript.contains("Add the tests"));
++    assert_eq!(
++        chat.transcript.last_agent_source.as_deref(),
++        Some("The change is implemented.\n"),
+     );
+ }
+ 
+diff --git a/codex-rs/tui/src/chatwidget/tests/composer_submission.rs b/codex-rs/tui/src/chatwidget/tests/composer_submission.rs
+--- a/codex-rs/tui/src/chatwidget/tests/composer_submission.rs
++++ b/codex-rs/tui/src/chatwidget/tests/composer_submission.rs
+@@ -1276,6 +1276,7 @@
+     }]));
+ 
+     chat.submit_user_message(UserMessage {
++        editor_selections: Vec::new(),
+         text: "@foo $foo".to_string(),
+         local_images: Vec::new(),
+         remote_image_urls: Vec::new(),
+@@ -1334,6 +1335,7 @@
+         text_elements,
+         local_images.clone(),
+         mention_bindings.clone(),
++        Vec::new(),
+         Vec::new(),
+     );
+ 
+@@ -1400,6 +1402,7 @@
+         local_images.clone(),
+         Vec::new(),
+         remote_image_urls.clone(),
++        Vec::new(),
+     );
+ 
+     assert_eq!(chat.bottom_pane.composer_text(), text);
+@@ -1767,6 +1770,7 @@
+     let remote_image_urls = vec!["https://example.com/queued-remote.png".to_string()];
+ 
+     chat.restore_user_message_to_composer(UserMessage {
++        editor_selections: Vec::new(),
+         text: text.clone(),
+         local_images: local_images.clone(),
+         remote_image_urls: remote_image_urls.clone(),
+@@ -1800,6 +1804,7 @@
+         .set_composer_pending_pastes(vec![(paste_placeholder.to_string(), "hello".to_string())]);
+ 
+     chat.restore_user_message_to_composer(UserMessage {
++        editor_selections: Vec::new(),
+         text: "[Image #1] retry prompt".to_string(),
+         local_images: vec![LocalImageAttachment {
+             placeholder: "[Image #1]".to_string(),
+@@ -1843,6 +1848,7 @@
+     chat.on_task_started();
+     chat.input_queue.queued_user_messages.push_back(
+         UserMessage {
++            editor_selections: Vec::new(),
+             text: "Implement the plan.".to_string(),
+             local_images: Vec::new(),
+             remote_image_urls: Vec::new(),
+@@ -1900,6 +1906,7 @@
+         },
+     ];
+     let message = UserMessage {
++        editor_selections: Vec::new(),
+         text,
+         text_elements: elements,
+         local_images: attachments,
+@@ -1966,6 +1973,7 @@
+         },
+     ];
+     let message = UserMessage {
++        editor_selections: Vec::new(),
+         text,
+         text_elements: elements,
+         local_images: attachments,
+@@ -2224,6 +2232,7 @@
+         initial_user_message: None,
+         startup_submission: None,
+         composer: Some(ThreadComposerState {
++            editor_selections: None,
+             text: "composer draft".to_string(),
+             ..Default::default()
+         }),
+@@ -2477,6 +2486,7 @@
+     );
+ 
+     chat.submit_user_message(UserMessage {
++        editor_selections: Vec::new(),
+         text: "$arabica-uae".to_string(),
+         local_images: Vec::new(),
+         remote_image_urls: Vec::new(),
+@@ -2626,6 +2636,7 @@
+         chat.set_task_mentions_enabled(enabled);
+         let title = "Review database migration";
+         chat.submit_user_message(UserMessage {
++            editor_selections: Vec::new(),
+             text: format!("Inspect @{title}"),
+             local_images: Vec::new(),
+             remote_image_urls: Vec::new(),
+@@ -2913,6 +2924,7 @@
+     pixels.save(&path).unwrap();
+     let placeholder = "[Image #1]";
+     let message = UserMessage {
++        editor_selections: Vec::new(),
+         local_images: vec![LocalImageAttachment {
+             placeholder: placeholder.into(),
+             path,
+@@ -3162,6 +3174,7 @@
+                     .save(&path)
+                     .unwrap();
+                 let message = UserMessage {
++                    editor_selections: Vec::new(),
+                     local_images: vec![LocalImageAttachment {
+                         placeholder: "[Image #1]".into(),
+                         path,
+diff --git a/codex-rs/tui/src/chatwidget/tests/plan_mode.rs b/codex-rs/tui/src/chatwidget/tests/plan_mode.rs
+--- a/codex-rs/tui/src/chatwidget/tests/plan_mode.rs
++++ b/codex-rs/tui/src/chatwidget/tests/plan_mode.rs
+@@ -1271,6 +1271,7 @@
+         }]));
+ 
+     chat.submit_user_message(UserMessage {
++        editor_selections: Vec::new(),
+         text: "$sample".to_string(),
+         local_images: Vec::new(),
+         remote_image_urls: Vec::new(),
+diff --git a/codex-rs/tui/src/chatwidget/tests/review_mode.rs b/codex-rs/tui/src/chatwidget/tests/review_mode.rs
+--- a/codex-rs/tui/src/chatwidget/tests/review_mode.rs
++++ b/codex-rs/tui/src/chatwidget/tests/review_mode.rs
+@@ -34,6 +34,7 @@
+ 
+     chat.input_queue.queued_user_messages.push_back(
+         UserMessage {
++            editor_selections: Vec::new(),
+             text: first_text,
+             local_images: vec![LocalImageAttachment {
+                 placeholder: first_placeholder.to_string(),
+@@ -47,6 +48,7 @@
+     );
+     chat.input_queue.queued_user_messages.push_back(
+         UserMessage {
++            editor_selections: Vec::new(),
+             text: second_text,
+             local_images: vec![LocalImageAttachment {
+                 placeholder: second_placeholder.to_string(),
+@@ -669,6 +671,7 @@
+     let text = "note".to_string();
+     let text_elements = vec![TextElement::new((0..4).into(), Some("note".to_string()))];
+     chat.submit_user_message(UserMessage {
++        editor_selections: Vec::new(),
+         text: text.clone(),
+         local_images: vec![LocalImageAttachment {
+             placeholder: "[Image #1]".to_string(),
+diff --git a/codex-rs/tui/src/chatwidget/tests/side.rs b/codex-rs/tui/src/chatwidget/tests/side.rs
+--- a/codex-rs/tui/src/chatwidget/tests/side.rs
++++ b/codex-rs/tui/src/chatwidget/tests/side.rs
+@@ -263,6 +263,7 @@
+             }) if emitted_parent_thread_id == parent_thread_id
+                 && user_message
+                     == UserMessage {
++                        editor_selections: Vec::new(),
+                         text: "explore the codebase".to_string(),
+                         local_images: Vec::new(),
+                         remote_image_urls: Vec::new(),
+diff --git a/codex-rs/tui/src/chatwidget/tests/slash_commands.rs b/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
+--- a/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
++++ b/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
+@@ -1125,6 +1125,7 @@
+ #[test]
+ fn merged_history_record_preserves_raw_text_and_rebased_elements() {
+     let first = UserMessage {
++        editor_selections: Vec::new(),
+         text: "Ask $figma".to_string(),
+         local_images: Vec::new(),
+         remote_image_urls: Vec::new(),
+@@ -1168,6 +1169,7 @@
+     let first_placeholder = "[Image #1]";
+     let second_placeholder = "[Image #1]";
+     let first = UserMessage {
++        editor_selections: Vec::new(),
+         text: format!("first {first_placeholder}"),
+         local_images: vec![LocalImageAttachment {
+             placeholder: first_placeholder.to_string(),
+@@ -1181,6 +1183,7 @@
+         mention_bindings: Vec::new(),
+     };
+     let second = UserMessage {
++        editor_selections: Vec::new(),
+         text: format!("internal {second_placeholder}"),
+         local_images: vec![LocalImageAttachment {
+             placeholder: second_placeholder.to_string(),
+diff --git a/codex-rs/tui/src/chatwidget/user_messages.rs b/codex-rs/tui/src/chatwidget/user_messages.rs
+--- a/codex-rs/tui/src/chatwidget/user_messages.rs
++++ b/codex-rs/tui/src/chatwidget/user_messages.rs
+@@ -31,6 +31,7 @@
+ 
+ #[derive(Debug, Clone, PartialEq)]
+ pub(crate) struct UserMessage {
++    pub(crate) editor_selections: Vec<crate::ai_code_editor_selection::EditorSelection>,
+     pub(crate) text: String,
+     pub(crate) local_images: Vec<LocalImageAttachment>,
+     /// Remote image attachments represented as URLs (for example data URLs)
+@@ -132,6 +133,7 @@
+ 
+ #[derive(Debug, Clone, PartialEq, Default)]
+ pub(super) struct ThreadComposerState {
++    pub(super) editor_selections: Option<Vec<crate::ai_code_editor_selection::EditorSelection>>,
+     pub(super) text: String,
+     pub(super) shell_mode: Option<bool>,
+     pub(super) local_images: Vec<LocalImageAttachment>,
+@@ -191,6 +193,7 @@
+ impl From<String> for UserMessage {
+     fn from(text: String) -> Self {
+         Self {
++            editor_selections: Vec::new(),
+             text,
+             local_images: Vec::new(),
+             remote_image_urls: Vec::new(),
+@@ -204,6 +207,7 @@
+ impl From<&str> for UserMessage {
+     fn from(text: &str) -> Self {
+         Self {
++            editor_selections: Vec::new(),
+             text: text.to_string(),
+             local_images: Vec::new(),
+             remote_image_urls: Vec::new(),
+@@ -245,6 +249,7 @@
+             })
+             .collect();
+         Some(UserMessage {
++            editor_selections: Vec::new(),
+             text,
+             local_images,
+             remote_image_urls: Vec::new(),
+@@ -377,6 +382,7 @@
+     next_label: &mut usize,
+ ) -> (UserMessage, UserMessageHistoryRecord) {
+     let UserMessage {
++        editor_selections,
+         text,
+         text_elements,
+         local_images,
+@@ -399,6 +405,7 @@
+ 
+     (
+         UserMessage {
++            editor_selections,
+             text,
+             local_images: remapped_images,
+             remote_image_urls,
+@@ -454,6 +461,7 @@
+ 
+ fn merge_remapped_user_messages(messages: impl IntoIterator<Item = UserMessage>) -> UserMessage {
+     let mut combined = UserMessage {
++        editor_selections: Vec::new(),
+         text: String::new(),
+         text_elements: Vec::new(),
+         local_images: Vec::new(),
+@@ -466,6 +474,7 @@
+             combined.text.push('\n');
+         }
+         let UserMessage {
++            editor_selections,
+             text,
+             text_elements,
+             local_images,
+@@ -481,6 +490,11 @@
+         combined.local_images.extend(local_images);
+         combined.remote_image_urls.extend(remote_image_urls);
+         combined.mention_bindings.extend(mention_bindings);
++        for selection in editor_selections {
++            if !combined.editor_selections.contains(&selection) {
++                combined.editor_selections.push(selection);
++            }
++        }
+     }
+ 
+     combined
+diff --git a/codex-rs/tui/src/chatwidget.rs b/codex-rs/tui/src/chatwidget.rs
+--- a/codex-rs/tui/src/chatwidget.rs
++++ b/codex-rs/tui/src/chatwidget.rs
+@@ -345,6 +345,7 @@
+ mod luna_reserve_return;
+ mod security_setup;
+ pub(crate) use backend_banners::AutomaticModelSwitchReason;
++mod ai_code_prompt;
+ mod protocol;
+ pub(crate) use protocol::final_agent_message;
+ pub(crate) use protocol::needs_agent_message;
+@@ -630,6 +631,7 @@
+     adaptive_chunking: AdaptiveChunkingPolicy,
+     // Stream lifecycle controller
+     stream_controller: Option<StreamController>,
++    ai_code_prompt_stream: Option<ai_code_prompt::PromptStream>,
+     // Stream lifecycle controller for proposed plan output.
+     plan_stream_controller: Option<PlanStreamController>,
+     pending_stream_consolidations: usize,
+diff --git a/codex-rs/tui/src/lib.rs b/codex-rs/tui/src/lib.rs
+--- a/codex-rs/tui/src/lib.rs
++++ b/codex-rs/tui/src/lib.rs
+@@ -107,6 +107,8 @@
+ 
+ mod activation_key_guard;
+ mod additional_dirs;
++mod ai_code_draft;
++mod ai_code_editor_selection;
+ mod analytics;
+ mod app;
+ mod app_backtrack;
+diff --git a/codex-rs/tui/src/app/app_server_requests.rs b/codex-rs/tui/src/app/app_server_requests.rs
+--- a/codex-rs/tui/src/app/app_server_requests.rs
++++ b/codex-rs/tui/src/app/app_server_requests.rs
+@@ -477,6 +477,12 @@
+             || self.pending_request(request).is_some()
+     }
+
++    pub(super) fn has_file_change_approval(&self, thread_id: &str, item_id: &str) -> bool {
++        self.file_change_approvals
++            .get(&(Self::canonical_thread_id(thread_id), item_id.to_owned()))
++            .is_some_and(|request| request.reply.is_some())
++    }
++
+     fn pending_request(&self, request: &ServerRequest) -> Option<&PendingServerRequest> {
+         match request {
+             ServerRequest::CommandExecutionRequestApproval { request_id, params } => {
+diff --git a/codex-rs/tui/src/app/event_dispatch.rs b/codex-rs/tui/src/app/event_dispatch.rs
+--- a/codex-rs/tui/src/app/event_dispatch.rs
++++ b/codex-rs/tui/src/app/event_dispatch.rs
+@@ -1664,6 +1664,9 @@
+             }
+             AppEvent::SubmitThreadOp { thread_id, op } => {
+                 self.submit_thread_op(app_server, thread_id, op).await?;
++            }
++            AppEvent::AiCodePatchFeedback { thread_id, turn_id, item_id, feedback } => {
++                self.submit_patch_feedback(app_server, thread_id, turn_id, item_id, feedback).await?;
+             }
+             AppEvent::ThreadHistoryEntryResponse { thread_id, event } => {
+                 self.enqueue_thread_history_entry_response(thread_id, event)
+diff --git a/codex-rs/tui/src/app/file_change_approvals.rs b/codex-rs/tui/src/app/file_change_approvals.rs
+--- a/codex-rs/tui/src/app/file_change_approvals.rs
++++ b/codex-rs/tui/src/app/file_change_approvals.rs
+@@ -5,8 +5,58 @@
+ //! the same changes that were already displayed in the transcript.
+
+ use super::*;
++use codex_app_server_protocol::FileChangeApprovalDecision;
++use codex_app_server_protocol::UserInput;
+
+ impl App {
++    pub(super) async fn submit_patch_feedback(
++        &mut self,
++        app_server: &mut AppServerSession,
++        thread_id: ThreadId,
++        turn_id: String,
++        item_id: String,
++        feedback: String,
++    ) -> Result<()> {
++        let decline =
++            AppCommand::patch_approval(item_id.clone(), FileChangeApprovalDecision::Decline);
++        if self.thread_unavailable(thread_id)
++            || self.chat_widget.rejects_misalignment_policy_op(&decline)
++            || !self
++                .pending_app_server_requests
++                .has_file_change_approval(&thread_id.to_string(), &item_id)
++            || self.active_turn_id_for_thread(thread_id).await.as_deref() != Some(turn_id.as_str())
++        {
++            self.chat_widget.add_error_message(format!(
++                "This file approval is no longer available. Unsent feedback: {feedback}"
++            ));
++            return Ok(());
++        }
++
++        // While the tool is waiting for approval, steer the same turn first so the
++        // model receives the reason alongside the declined patch result.
++        let result = app_server.turn_steer(
++            thread_id,
++            turn_id,
++            uuid::Uuid::new_v4().to_string(),
++            vec![UserInput::Text {
++                text: format!("I reject the proposed file changes. Revise the diff using this feedback and ask for approval again:\n{feedback}"),
++                text_elements: Vec::new(),
++            }],
++            None,
++        ).await;
++        let operation = match result {
++            Ok(_) => decline,
++            Err(error) => {
++                self.chat_widget.add_error_message(format!(
++                    "Could not send patch feedback: {error}. Unsent feedback: {feedback}"
++                ));
++                AppCommand::patch_approval(item_id, FileChangeApprovalDecision::Cancel)
++            }
++        };
++        self.submit_thread_op(app_server, thread_id, operation)
++            .await
++    }
++
+     pub(super) async fn thread_file_change_changes(
+         &self,
+         thread_id: ThreadId,
+diff --git a/codex-rs/tui/src/app/thread_routing.rs b/codex-rs/tui/src/app/thread_routing.rs
+--- a/codex-rs/tui/src/app/thread_routing.rs
++++ b/codex-rs/tui/src/app/thread_routing.rs
+@@ -383,6 +383,7 @@
+                     thread_id,
+                     thread_label,
+                     id: params.item_id.clone(),
++                        turn_id: params.turn_id.clone(),
+                     reason: params.reason.clone(),
+                     cwd: self
+                         .thread_cwd(thread_id)
+diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
+--- a/codex-rs/tui/src/app_event.rs
++++ b/codex-rs/tui/src/app_event.rs
+@@ -584,6 +584,13 @@
+         op: AppCommand,
+     },
+
++    AiCodePatchFeedback {
++        thread_id: ThreadId,
++        turn_id: String,
++        item_id: String,
++        feedback: String,
++    },
++
+     /// Confirm retrying a safety-buffered turn with the server-selected model.
+     ConfirmSafetyBufferedRetry {
+         thread_id: ThreadId,
+diff --git a/codex-rs/tui/src/bottom_pane/approval_overlay.rs b/codex-rs/tui/src/bottom_pane/approval_overlay.rs
+--- a/codex-rs/tui/src/bottom_pane/approval_overlay.rs
++++ b/codex-rs/tui/src/bottom_pane/approval_overlay.rs
+@@ -25,6 +25,7 @@
+ use crate::bottom_pane::list_selection_view::SelectionItem;
+ use crate::bottom_pane::list_selection_view::SelectionViewParams;
+ use crate::bottom_pane::popup_consts::accept_cancel_hint_line;
++use crate::bottom_pane::textarea::TextArea;
+ use crate::diff_model::FileChange;
+ use crate::exec_command::strip_bash_lc_and_escape;
+ use crate::history_cell;
+@@ -67,6 +68,7 @@
+ use ratatui::text::Line;
+ use ratatui::text::Span;
+ use ratatui::widgets::Paragraph;
++use ratatui::widgets::WidgetRef;
+ use ratatui::widgets::Wrap;
+
+ /// Request coming from the agent that needs user approval.
+@@ -107,6 +109,7 @@
+     pub thread_id: ThreadId,
+     pub thread_label: Option<String>,
+     pub id: String,
++    pub turn_id: String,
+     pub reason: Option<String>,
+     pub cwd: AbsolutePathBuf,
+     pub changes: HashMap<PathBuf, FileChange>,
+@@ -194,6 +197,8 @@
+     features: Features,
+     approval_keymap: ApprovalKeymap,
+     list_keymap: ListKeymap,
++    ai_code_patch_feedback: bool,
++    feedback: Option<TextArea>,
+ }
+
+ impl ApprovalOverlay {
+@@ -203,6 +208,24 @@
+         features: Features,
+         approval_keymap: ApprovalKeymap,
+         list_keymap: ListKeymap,
++    ) -> Self {
++        Self::with_patch_feedback(
++            request,
++            app_event_tx,
++            features,
++            approval_keymap,
++            list_keymap,
++            crate::ai_code_editor_selection::source().is_some(),
++        )
++    }
++
++    fn with_patch_feedback(
++        request: ApprovalRequest,
++        app_event_tx: AppEventSender,
++        features: Features,
++        approval_keymap: ApprovalKeymap,
++        list_keymap: ListKeymap,
++        ai_code_patch_feedback: bool,
+     ) -> Self {
+         let mut view = Self {
+             current_request: None,
+@@ -215,6 +238,8 @@
+             features,
+             approval_keymap,
+             list_keymap,
++            ai_code_patch_feedback,
++            feedback: None,
+         };
+         view.set_current(request);
+         view
+@@ -243,6 +268,7 @@
+
+     fn set_current(&mut self, request: ApprovalRequest) {
+         self.current_complete = false;
++        self.feedback = None;
+         let header = build_header(&request);
+         let (options, params) = Self::build_options(
+             &request,
+@@ -250,6 +276,7 @@
+             &self.features,
+             &self.approval_keymap,
+             &self.list_keymap,
++            self.ai_code_patch_feedback,
+         );
+         self.current_request = Some(request);
+         self.options = options;
+@@ -263,7 +290,10 @@
+         _features: &Features,
+         approval_keymap: &ApprovalKeymap,
+         list_keymap: &ListKeymap,
++        ai_code_patch_feedback: bool,
+     ) -> (Vec<ApprovalOption>, SelectionViewParams) {
++        let patch_feedback =
++            ai_code_patch_feedback && matches!(request, ApprovalRequest::ApplyPatch(_));
+         let (options, title) = match request {
+             ApprovalRequest::Exec(request) => {
+                 let title = if request.kind == CommandExecutionApprovalKind::WriteStdin {
+@@ -299,7 +329,7 @@
+                 "Would you like to grant these permissions?".to_string(),
+             ),
+             ApprovalRequest::ApplyPatch(_) => (
+-                patch_options(approval_keymap),
++                patch_options(approval_keymap, patch_feedback),
+                 "Would you like to make the following edits?".to_string(),
+             ),
+             ApprovalRequest::McpElicitation(request) => (
+@@ -332,8 +362,14 @@
+             })
+             .collect();
+
++        let mut footer = approval_footer_hint(request, approval_keymap, list_keymap);
++        if patch_feedback {
++            footer
++                .spans
++                .push(" · Tab on option 3 to write feedback".into());
++        }
+         let params = SelectionViewParams {
+-            footer_hint: Some(approval_footer_hint(request, approval_keymap, list_keymap)),
++            footer_hint: Some(footer),
+             items,
+             header,
+             header_view_all_hint: approval_keymap
+@@ -351,6 +387,10 @@
+         let Some(option) = self.options.get(actual_idx) else {
+             return;
+         };
++        if matches!(option.decision, ApprovalDecision::PatchFeedback) {
++            self.feedback = Some(TextArea::new_single_line());
++            return;
++        }
+         if let Some(request) = self.current_request.as_ref() {
+             match (request, &option.decision) {
+                 (ApprovalRequest::Exec(request), ApprovalDecision::Command(decision)) => {
+@@ -512,6 +552,7 @@
+     }
+
+     fn advance_queue(&mut self) {
++        self.feedback = None;
+         if let Some(next) = self.queue.pop() {
+             self.set_current(next);
+         } else {
+@@ -554,7 +595,38 @@
+             }
+         }
+         self.queue.clear();
++        self.feedback = None;
+         self.done = true;
++    }
++
++    fn handle_feedback_key(&mut self, key: KeyEvent) {
++        let Some(input) = self.feedback.as_mut() else {
++            return;
++        };
++        if key.kind == KeyEventKind::Release {
++            return;
++        }
++        match (key.code, key.modifiers) {
++            (KeyCode::Esc, KeyModifiers::NONE) => self.feedback = None,
++            (KeyCode::Enter, KeyModifiers::NONE) => {
++                let feedback = input.text().trim();
++                if feedback.is_empty() || key.kind != KeyEventKind::Press {
++                    return;
++                }
++                if let Some(ApprovalRequest::ApplyPatch(request)) = &self.current_request {
++                    self.app_event_tx.send(AppEvent::AiCodePatchFeedback {
++                        thread_id: request.thread_id,
++                        turn_id: request.turn_id.clone(),
++                        item_id: request.id.clone(),
++                        feedback: feedback.to_string(),
++                    });
++                    self.current_complete = true;
++                    self.advance_queue();
++                }
++            }
++            (KeyCode::Tab | KeyCode::BackTab, _) => {}
++            _ => input.input(key),
++        }
+     }
+
+     /// Apply approval-specific shortcuts before delegating to list navigation.
+@@ -605,7 +677,24 @@
+             .with(crate::keymap::KeymapContext::List)
+     }
+
++    fn prefer_esc_to_handle_key_event(&self) -> bool {
++        self.feedback.is_some()
++    }
++
+     fn handle_key_event(&mut self, key_event: KeyEvent) {
++        if self.feedback.is_some() {
++            self.handle_feedback_key(key_event);
++            return;
++        }
++        if key_event.kind == KeyEventKind::Press
++            && key_event.code == KeyCode::Tab
++            && key_event.modifiers.is_empty()
++            && let Some(idx) = self.list.selected_actual_idx()
++            && matches!(self.options[idx].decision, ApprovalDecision::PatchFeedback)
++        {
++            self.apply_selection(idx);
++            return;
++        }
+         if self.try_handle_shortcut(&key_event) {
+             return;
+         }
+@@ -613,6 +702,14 @@
+         if let Some(idx) = self.list.take_last_selected_index() {
+             self.apply_selection(idx);
+         }
++    }
++
++    fn handle_paste(&mut self, pasted: String) -> bool {
++        let Some(input) = self.feedback.as_mut() else {
++            return false;
++        };
++        input.insert_str_at(input.cursor(), &pasted.replace(['\n', '\r'], " "));
++        true
+     }
+
+     fn on_ctrl_c(&mut self) -> CancellationEvent {
+@@ -658,16 +755,39 @@
+
+ impl Renderable for ApprovalOverlay {
+     fn desired_height(&self, width: u16) -> u16 {
+-        self.list.desired_height(width)
+-    }
+-
+-    fn render(&self, area: Rect, buf: &mut Buffer) {
++        self.list
++            .desired_height(width)
++            .saturating_add(if self.feedback.is_some() { 3 } else { 0 })
++    }
++
++    fn render(&self, mut area: Rect, buf: &mut Buffer) {
++        if let Some(input) = &self.feedback {
++            let [label, field, hint] = feedback_rows(area);
++            Line::from("What should Codex change?".bold()).render(label, buf);
++            input.render_ref(field, buf);
++            Line::from("Enter to send feedback · Esc to return".dim()).render(hint, buf);
++            area.height = area.height.saturating_sub(3);
++        }
+         self.list.render(area, buf);
+     }
+
+     fn cursor_pos(&self, area: Rect) -> Option<(u16, u16)> {
+-        self.list.cursor_pos(area)
+-    }
++        if let Some(input) = &self.feedback {
++            input.cursor_pos(feedback_rows(area)[1])
++        } else {
++            self.list.cursor_pos(area)
++        }
++    }
++}
++
++fn feedback_rows(area: Rect) -> [Rect; 3] {
++    [3, 2, 1].map(|distance| {
++        if area.height < distance {
++            Rect::default()
++        } else {
++            Rect::new(area.x, area.bottom() - distance, area.width, 1)
++        }
++    })
+ }
+
+ fn approval_footer_hint(
+@@ -830,6 +950,7 @@
+ enum ApprovalDecision {
+     Command(CommandExecutionApprovalDecision),
+     FileChange(FileChangeApprovalDecision),
++    PatchFeedback,
+     Permissions(PermissionsDecision),
+     McpElicitation(McpServerElicitationAction),
+ }
+@@ -1053,7 +1174,26 @@
+     }
+ }
+
+-fn patch_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
++fn patch_options(keymap: &ApprovalKeymap, feedback_enabled: bool) -> Vec<ApprovalOption> {
++    if feedback_enabled {
++        return vec![
++            ApprovalOption {
++                label: "Apply".into(),
++                decision: ApprovalDecision::FileChange(FileChangeApprovalDecision::Accept),
++                shortcuts: keymap.approve.clone(),
++            },
++            ApprovalOption {
++                label: "Reject".into(),
++                decision: ApprovalDecision::FileChange(FileChangeApprovalDecision::Cancel),
++                shortcuts: keymap.decline.clone(),
++            },
++            ApprovalOption {
++                label: "Reject with feedback".into(),
++                decision: ApprovalDecision::PatchFeedback,
++                shortcuts: Vec::new(),
++            },
++        ];
++    }
+     vec![
+         ApprovalOption {
+             label: "Yes, proceed".to_string(),
+@@ -1294,6 +1434,64 @@
+             request_id: RequestId::String("request-1".to_string()),
+             message: "Need more information".to_string(),
+         })
++    }
++
++    #[test]
++    fn patch_feedback_waits_for_nonempty_input_and_escape_keeps_the_review_pending() {
++        let thread_id = ThreadId::new();
++        let request = ApprovalRequest::ApplyPatch(ApplyPatchApprovalRequest {
++            thread_id,
++            thread_label: None,
++            id: "approval-item".into(),
++            turn_id: "approval-turn".into(),
++            reason: None,
++            cwd: absolute_path("/tmp"),
++            changes: HashMap::from([(
++                PathBuf::from("review.txt"),
++                FileChange::Add {
++                    content: "diff-content".into(),
++                },
++            )]),
++        });
++        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
++        let keymap = crate::keymap::RuntimeKeymap::defaults();
++        let mut view = ApprovalOverlay::with_patch_feedback(
++            request,
++            AppEventSender::new(events),
++            Features::with_defaults(),
++            keymap.approval,
++            keymap.list,
++            true,
++        );
++        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
++        let rendered = render_overlay_lines(&view, 100);
++        assert!(rendered.contains("Reject with feedback"));
++        view.handle_key_event(press(KeyCode::Tab));
++        assert!(view.feedback.is_none());
++        view.handle_key_event(press(KeyCode::Down));
++        view.handle_key_event(press(KeyCode::Down));
++        view.handle_key_event(press(KeyCode::Tab));
++        assert!(view.feedback.is_some());
++        assert!(view.prefer_esc_to_handle_key_event());
++        view.handle_key_event(press(KeyCode::Enter));
++        assert!(!view.is_complete());
++        assert!(view.handle_paste("Discard this draft".into()));
++        view.handle_key_event(press(KeyCode::Esc));
++        assert!(view.feedback.is_none());
++        assert!(!view.prefer_esc_to_handle_key_event());
++        assert!(!view.is_complete());
++        assert!(receiver.try_recv().is_err());
++
++        view.handle_key_event(press(KeyCode::Tab));
++        assert!(view.handle_paste("Keep the original wording".into()));
++        view.handle_key_event(press(KeyCode::Enter));
++        assert!(view.is_complete());
++        assert!(matches!(
++            receiver.try_recv().unwrap(),
++            AppEvent::AiCodePatchFeedback { thread_id: actual, turn_id, item_id, feedback }
++                if actual == thread_id && turn_id == "approval-turn"
++                    && item_id == "approval-item" && feedback == "Keep the original wording"
++        ));
+     }
+
+     #[test]
+@@ -1325,6 +1523,7 @@
+                 &Features::with_defaults(),
+                 &keymap.approval,
+                 &keymap.list,
++                false,
+             );
+             let approval = params
+                 .items
+@@ -1491,6 +1690,7 @@
+                 thread_id: ThreadId::new(),
+                 thread_label: None,
+                 id: "patch".into(),
++                turn_id: "turn".into(),
+                 reason: None,
+                 cwd: absolute_path("/tmp"),
+                 changes: HashMap::new(),
+@@ -2268,6 +2468,7 @@
+             thread_id: ThreadId::new(),
+             thread_label: Some("Banach [worker]".to_string()),
+             id: "test".to_string(),
++            turn_id: "turn".into(),
+             reason: None,
+             cwd: test_path_buf("/tmp").abs(),
+             changes,
+@@ -2301,6 +2502,7 @@
+             thread_id: ThreadId::new(),
+             thread_label: None,
+             id: "test".to_string(),
++            turn_id: "turn".into(),
+             reason: None,
+             cwd: absolute_path("/tmp"),
+             changes: HashMap::new(),
+diff --git a/codex-rs/tui/src/chatwidget/tool_requests.rs b/codex-rs/tui/src/chatwidget/tool_requests.rs
+--- a/codex-rs/tui/src/chatwidget/tool_requests.rs
++++ b/codex-rs/tui/src/chatwidget/tool_requests.rs
+@@ -322,6 +322,7 @@
+             thread_id: self.thread_id.unwrap_or_default(),
+             thread_label: None,
+             id: ev.call_id,
++            turn_id: ev.turn_id,
+             reason: ev.reason,
+             changes: ev.changes,
+             cwd: self.config.cwd.clone(),
+diff --git a/codex-rs/tui/src/ai_code_draft.rs b/codex-rs/tui/src/ai_code_draft.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/tui/src/ai_code_draft.rs
+@@ -0,0 +1,229 @@
++//! Transfers an unsent AI Code composer between two authenticated terminal sessions.
++
++use std::fs;
++use std::io;
++use std::path::Component;
++use std::path::Path;
++use std::path::PathBuf;
++
++use codex_protocol::ThreadId;
++use codex_protocol::user_input::TextElement;
++use serde::Deserialize;
++use serde::Serialize;
++
++use crate::ai_code_editor_selection::EditorSelection;
++use crate::bottom_pane::LocalImageAttachment;
++use crate::bottom_pane::MentionBinding;
++use crate::chatwidget::ChatWidget;
++
++const REQUEST: &str = "draft-capture.json";
++const SNAPSHOT: &str = "draft.json";
++const CAPTURE_FAILED: &str = "draft-capture-failed";
++const RESTORED: &str = "draft-restored";
++const RESTORE_FAILED: &str = "draft-restore-failed";
++const DIRECTORY_PREFIX: &str = "codex-jetbrains-draft-";
++const VERSION: u32 = 1;
++
++#[derive(Deserialize)]
++struct CaptureRequest {
++    thread_id: ThreadId,
++    transfer_id: uuid::Uuid,
++}
++
++#[derive(Deserialize, Serialize)]
++pub(crate) struct RestartDraft {
++    pub(crate) text: String,
++    pub(crate) cursor: usize,
++    pub(crate) shell_mode: Option<bool>,
++    pub(crate) vim_normal_mode: bool,
++    pub(crate) text_elements: Vec<TextElement>,
++    pub(crate) local_images: Vec<LocalImageAttachment>,
++    pub(crate) remote_image_urls: Vec<String>,
++    pub(crate) mention_bindings: Vec<MentionBinding>,
++    pub(crate) pending_pastes: Vec<(String, String)>,
++    pub(crate) editor_selections: Vec<EditorSelection>,
++}
++
++#[derive(Deserialize, Serialize)]
++struct Snapshot {
++    version: u32,
++    thread_id: ThreadId,
++    draft: RestartDraft,
++}
++
++pub(crate) struct DraftBridge {
++    state: PathBuf,
++    restore_id: Option<uuid::Uuid>,
++    restore_failed: bool,
++    last_capture: Option<uuid::Uuid>,
++    captured: bool,
++}
++
++impl DraftBridge {
++    pub(crate) fn from_env() -> Option<Self> {
++        let state = PathBuf::from(std::env::var_os("AI_CODE_DRAFT_STATE")?);
++        if !state.is_absolute() || !state.parent()?.is_dir() {
++            return None;
++        }
++        let restore_id = match std::env::var("AI_CODE_DRAFT_RESTORE_ID") {
++            Ok(value) => Some(uuid::Uuid::parse_str(&value).ok()?),
++            Err(std::env::VarError::NotPresent) => None,
++            Err(std::env::VarError::NotUnicode(_)) => return None,
++        };
++        Some(Self {
++            state,
++            restore_id,
++            restore_failed: false,
++            last_capture: None,
++            captured: false,
++        })
++    }
++
++    pub(crate) fn blocks_input(&self, chat: &ChatWidget) -> bool {
++        self.captured
++            || (self.restore_id.is_some()
++                && !chat.has_active_view()
++                && !chat.has_pending_protected_request())
++    }
++
++    /// Run on the TUI event loop so attachment ranges and pending pastes are captured together.
++    pub(crate) fn poll(&mut self, chat: &mut ChatWidget) -> bool {
++        let Some(thread_id) = chat.thread_id() else {
++            return false;
++        };
++        if let Some(id) = self.restore_id {
++            if self.restore_failed || !chat.can_restore_restart_draft() {
++                return false;
++            }
++            let restored = self.load_draft(id, thread_id).and_then(|draft| {
++                chat.restore_restart_draft(draft);
++                write_marker(&self.state.join(RESTORED))
++            });
++            if restored.is_ok() {
++                self.restore_id = None;
++                return true;
++            }
++            self.restore_failed = true;
++            let _ = write_marker(&self.state.join(RESTORE_FAILED));
++            return false;
++        }
++
++        let request = match fs::read(self.state.join(REQUEST)) {
++            Ok(request) => request,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => {
++                self.last_capture = None;
++                self.captured = false;
++                return false;
++            }
++            Err(_) => return false,
++        };
++        let Ok(request) = serde_json::from_slice::<CaptureRequest>(&request) else {
++            return false;
++        };
++        if self.last_capture == Some(request.transfer_id) {
++            return false;
++        }
++        self.last_capture = Some(request.transfer_id);
++        let Ok(directory) = self.transfer_directory(request.transfer_id) else {
++            return false;
++        };
++        self.captured = request.thread_id == thread_id
++            && save_snapshot(&directory, thread_id, chat.capture_restart_draft()).is_ok();
++        if !self.captured {
++            let _ = write_marker(&directory.join(CAPTURE_FAILED));
++        }
++        false
++    }
++
++    fn transfer_directory(&self, id: uuid::Uuid) -> io::Result<PathBuf> {
++        let parent = self.state.parent().ok_or_else(invalid_snapshot)?;
++        let directory = parent.join(format!("{DIRECTORY_PREFIX}{id}"));
++        if fs::symlink_metadata(&directory)?.file_type().is_dir() {
++            Ok(directory)
++        } else {
++            Err(invalid_snapshot())
++        }
++    }
++
++    fn load_draft(&self, id: uuid::Uuid, thread_id: ThreadId) -> io::Result<RestartDraft> {
++        let directory = self.transfer_directory(id)?;
++        let file = fs::File::open(directory.join(SNAPSHOT))?;
++        let mut snapshot: Snapshot = serde_json::from_reader(io::BufReader::new(file))?;
++        if snapshot.version != VERSION || snapshot.thread_id != thread_id {
++            return Err(invalid_snapshot());
++        }
++        if !snapshot.draft.local_images.is_empty() {
++            // The terminal launcher owns these image files until its TUI exits.
++            let images = self.state.join("draft-images");
++            fs::create_dir(&images)?;
++            for image in &mut snapshot.draft.local_images {
++                let mut components = image.path.components();
++                let Some(Component::Normal(file_name)) = components.next() else {
++                    return Err(invalid_snapshot());
++                };
++                if components.next().is_some() {
++                    return Err(invalid_snapshot());
++                }
++                let source = directory.join(file_name);
++                if !fs::symlink_metadata(&source)?.file_type().is_file() {
++                    return Err(invalid_snapshot());
++                }
++                let target = images.join(file_name);
++                copy_image(&source, &target)?;
++                image.path = target;
++            }
++        }
++        Ok(snapshot.draft)
++    }
++}
++
++fn save_snapshot(directory: &Path, thread_id: ThreadId, mut draft: RestartDraft) -> io::Result<()> {
++    for (index, image) in draft.local_images.iter_mut().enumerate() {
++        if !fs::metadata(&image.path)?.is_file() {
++            return Err(invalid_snapshot());
++        }
++        let mut file_name = format!("image-{index}");
++        if let Some(extension) = image.path.extension().and_then(|value| value.to_str())
++            && !extension.is_empty()
++            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
++        {
++            file_name.push('.');
++            file_name.push_str(extension);
++        }
++        copy_image(&image.path, &directory.join(&file_name))?;
++        image.path = PathBuf::from(file_name);
++    }
++    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
++    serde_json::to_writer(
++        temporary.as_file_mut(),
++        &Snapshot {
++            version: VERSION,
++            thread_id,
++            draft,
++        },
++    )?;
++    temporary.persist_noclobber(directory.join(SNAPSHOT))?;
++    Ok(())
++}
++
++fn copy_image(source: &Path, target: &Path) -> io::Result<()> {
++    let mut source = fs::File::open(source)?;
++    let mut target = fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(target)?;
++    io::copy(&mut source, &mut target)?;
++    Ok(())
++}
++
++fn write_marker(path: &Path) -> io::Result<()> {
++    fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(path)?;
++    Ok(())
++}
++
++fn invalid_snapshot() -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, "invalid AI Code draft transfer")
++}
+diff --git a/codex-rs/tui/src/app/startup.rs b/codex-rs/tui/src/app/startup.rs
+--- a/codex-rs/tui/src/app/startup.rs
++++ b/codex-rs/tui/src/app/startup.rs
+@@ -1386,6 +1386,11 @@
+         backends.settings = backend_settings;
+
+         let mut parked_side_completions = HashMap::<_, Vec<AppEvent>>::new();
++        let mut ai_code_draft = matches!(app.app_server_target, AppServerTarget::Remote { .. })
++            .then(crate::ai_code_draft::DraftBridge::from_env)
++            .flatten();
++        let mut ai_code_draft_tick = tokio::time::interval(Duration::from_millis(150));
++        ai_code_draft_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+         let exit_reason_result = if let Some(exit_reason) = pre_loop_exit_reason {
+             Ok(exit_reason)
+         } else {
+@@ -1567,6 +1572,16 @@
+                     .rate_limit_refresh_interval()
+                     .and_then(|interval| app.rate_limit_refresh_state.poll_deadline(interval));
+                 let control = select! {
++                    _ = ai_code_draft_tick.tick(), if ai_code_draft.is_some()
++                        && !app.reconnect.offline && !waiting_for_initial_session_header
++                        && !has_pending_app_events => {
++                        if let Some(bridge) = ai_code_draft.as_mut()
++                            && bridge.poll(&mut app.chat_widget)
++                        {
++                            tui.frame_requester().schedule_frame();
++                        }
++                        AppRunControl::Continue
++                    }
+                     result = async {
+                         match app.daemon_restart.as_mut() {
+                             Some(task) => task.await,
+@@ -1707,6 +1722,11 @@
+                     event = tui_events.next(), if app.can_read_terminal_after_thread_switch(tui, &app_event_rx)
+                         && (app.reconnect.offline || !block_terminal_input_for_pending_startup_events) => {
+                         if let Some(event) = event {
++                            if matches!(&event, TuiEvent::Key(_) | TuiEvent::Paste(_) | TuiEvent::Mouse(_))
++                                && ai_code_draft.as_ref().is_some_and(|bridge| bridge.blocks_input(&app.chat_widget))
++                            {
++                                continue;
++                            }
+                             if (matches!(
+                                 &event,
+                                 TuiEvent::Key(key)

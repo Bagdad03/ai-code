@@ -1,0 +1,13 @@
+<!-- Modified for AI Code from Codex CLI Companion by lawlielt. -->
+
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 16 16">
+  <defs>
+    <linearGradient id="background" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop stop-color="#243E82"/>
+      <stop offset="1" stop-color="#141D45"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="14.5" height="14.5" rx="3.5" fill="url(#background)" stroke="#3B5595" stroke-width="0.5"/>
+  <path d="M3.55 11.15 5.85 4.85l2.4 6.3M4.45 8.95h2.93" fill="none" stroke="#F5F7FF" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M10 4.85h2.9M11.45 4.85v6.3M10 11.15h2.9" fill="none" stroke="#7AF4D7" stroke-width="1.15" stroke-linecap="round"/>
+</svg>

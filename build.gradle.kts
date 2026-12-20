@@ -1,0 +1,187 @@
+// Modified for AI Code from Codex CLI Companion by lawlielt.
+
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
+import org.jetbrains.intellij.platform.gradle.tasks.PatchPluginXmlTask
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
+
+plugins {
+    alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.intellij.platform)
+}
+
+group = "dev.codexreview.cli"
+version = providers.gradleProperty("pluginVersion").get()
+val reviewIdePath = providers.gradleProperty("reviewIdePath")
+require(providers.gradleProperty("aiCodeDistribution").getOrElse("full") == "full") {
+    "Use codexComposerPlatform=windows-x86_64 to build the Windows System Codex package"
+}
+val composerDir = providers.gradleProperty("codexComposerDir").orNull?.let { file(it) }
+val composerPlatform = providers.gradleProperty("codexComposerPlatform")
+    .getOrElse("windows-linux")
+val windowsSystemCodex = composerPlatform == "windows-x86_64"
+val windowsComposerFiles = listOf("windows-x86_64/codex.exe", "windows-x86_64/codex-code-mode-host.exe")
+val composerClients = when (composerPlatform) {
+    "windows-linux" -> windowsComposerFiles + "linux-x86_64/codex"
+    "windows-x86_64" -> emptyList()
+    "linux-x86_64" -> listOf("linux-x86_64/codex")
+    "mac-arm64" -> listOf("mac-arm64/codex")
+    else -> error("Unknown codexComposerPlatform '$composerPlatform'")
+}
+val marketplaceOs = when (composerPlatform) {
+    "windows-x86_64" -> "windows"
+    "linux-x86_64" -> "linux"
+    else -> null
+}
+val marketplaceDependencies = marketplaceOs?.let {
+    listOf("com.intellij.modules.os.$it", "com.intellij.modules.arch.x86_64")
+}.orEmpty()
+
+repositories {
+    mavenCentral()
+    intellijPlatform {
+        defaultRepositories()
+    }
+}
+
+dependencies {
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.pdfbox)
+
+    intellijPlatform {
+        val localIde = reviewIdePath.orNull
+        if (localIde != null) {
+            local(localIde)
+        } else {
+            intellijIdea(libs.versions.intellij.platform.ide)
+        }
+        bundledPlugin("org.jetbrains.plugins.terminal")
+        bundledPlugin("com.intellij.java")
+        bundledModule("intellij.libraries.jsoup")
+        bundledModule("intellij.platform.vcs.impl")
+        pluginVerifier()
+    }
+
+    testImplementation(libs.junit)
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+kotlin {
+    sourceSets.named("main") {
+        kotlin.srcDir("src/full/kotlin")
+    }
+    sourceSets.named("test") {
+        kotlin.srcDir("src/full/test")
+    }
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_25
+        languageVersion = KotlinVersion.KOTLIN_2_2
+        apiVersion = KotlinVersion.KOTLIN_2_2
+    }
+}
+
+intellijPlatform {
+    buildSearchableOptions = marketplaceOs == null
+
+    pluginConfiguration {
+        name = "AI Code"
+        version = if (marketplaceOs == null) project.version.toString() else "${project.version}-$composerPlatform"
+
+        vendor {
+            name.set(providers.gradleProperty("pluginVendorName").orElse("AI Code contributors"))
+            email.set(providers.gradleProperty("pluginVendorEmail"))
+            url.set(providers.gradleProperty("pluginVendorUrl"))
+        }
+
+        ideaVersion {
+            sinceBuild = "262"
+            untilBuild = "263.*"
+        }
+    }
+
+    pluginVerification {
+        ides {
+            current()
+        }
+    }
+}
+
+tasks {
+    named<PatchPluginXmlTask>("patchPluginXml") {
+        inputs.property("aiCodeMarketplaceDependencies", marketplaceDependencies)
+        inputs.property("aiCodeWindowsSystemCodex", windowsSystemCodex)
+        if (marketplaceDependencies.isNotEmpty()) {
+            doLast {
+                val descriptor = outputFile.get().asFile
+                val document = DocumentBuilderFactory.newDefaultInstance().newDocumentBuilder().parse(descriptor)
+                val root = document.documentElement
+                if (windowsSystemCodex) {
+                    val description = root.getElementsByTagName("description").item(0)
+                    description.textContent = description.textContent.replace(
+                        "Includes Codex CLI 0.172.0 and requires the IntelliJ Terminal plugin.",
+                        "Requires an installed Codex CLI and the IntelliJ Terminal plugin. " +
+                            "Profiles requiring managed HTTPS or a managed GitLab proxy are unsupported.",
+                    )
+                    val actions = root.getElementsByTagName("action")
+                    (0 until actions.length).map { actions.item(it) }.first {
+                        it.attributes.getNamedItem("id")?.nodeValue == "CodexReview.ConfigureGitLabRead"
+                    }.let { it.parentNode.removeChild(it) }
+                }
+                if (marketplaceDependencies.isNotEmpty()) {
+                    val dependencies = root.getElementsByTagName("dependencies").item(0)
+                        ?: root.appendChild(document.createElement("dependencies"))
+                    for (id in marketplaceDependencies) {
+                        dependencies.appendChild(document.createElement("plugin").apply { setAttribute("id", id) })
+                    }
+                }
+                TransformerFactory.newDefaultInstance().newTransformer().transform(DOMSource(document), StreamResult(descriptor))
+            }
+        }
+    }
+
+    test {
+        useJUnit()
+        testLogging {
+            events("failed", "skipped")
+            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        }
+    }
+
+    named<Zip>("buildPlugin") {
+        if (composerPlatform != "windows-linux") {
+            archiveVersion.set(project.version.toString())
+            archiveClassifier.set(composerPlatform)
+        }
+        from("LICENSE", "NOTICE", "PRIVACY.md")
+        if (windowsSystemCodex) {
+            from("packaging/windows-system-codex/system-codex-only")
+        } else {
+            doFirst {
+                require(composerDir != null) { "Set -PcodexComposerDir to package the bundled Codex binaries" }
+            }
+        }
+        if (!windowsSystemCodex && composerDir != null) {
+            from("native/licenses") { into("native/licenses") }
+            val files = composerClients + listOf("LICENSE", "NOTICE")
+            doFirst {
+                val missing = files.filterNot { composerDir.resolve(it).isFile }
+                require(missing.isEmpty()) { "Missing Codex composer files in $composerDir: ${missing.joinToString()}" }
+            }
+            from(composerDir) {
+                into("native")
+                include(files)
+                filesMatching(listOf("linux-x86_64/codex", "mac-arm64/codex")) {
+                    permissions { unix("755") }
+                }
+            }
+        }
+    }
+}

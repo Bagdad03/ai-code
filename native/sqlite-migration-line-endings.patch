@@ -1,0 +1,230 @@
+diff --git a/codex-rs/state/src/migrations.rs b/codex-rs/state/src/migrations.rs
+--- a/codex-rs/state/src/migrations.rs
++++ b/codex-rs/state/src/migrations.rs
+@@ -1,6 +1,9 @@
+ use std::borrow::Cow;
+ 
+ use crate::sqlite::SqliteWriteQueryExt;
++use sqlx::AssertSqlSafe;
++use sqlx::SqlSafeStr;
++use sqlx::migrate::Migration;
+ use sqlx::migrate::Migrator;
+ use sqlx_sqlite::SqlitePool;
+ 
+@@ -55,6 +58,20 @@
+     runtime_migrator(&THREAD_HISTORY_MIGRATOR)
+ }
+ 
++pub(crate) fn windows_migration_checksum(migration: &Migration) -> Cow<'static, [u8]> {
++    // The pinned source archive uses LF. Official Windows Codex embeds SQL from
++    // a CRLF checkout. SQLx hashes the original bytes, including line endings.
++    let windows_sql = migration.sql.as_str().replace('\n', "\r\n");
++    Migration::new(
++        migration.version,
++        migration.description.clone(),
++        migration.migration_type,
++        AssertSqlSafe(windows_sql).into_sql_str(),
++        migration.no_tx,
++    )
++    .checksum
++}
++
+ pub(crate) async fn repair_legacy_recency_migration_version(
+     pool: &SqlitePool,
+     migrator: &Migrator,
+@@ -66,6 +83,7 @@
+     else {
+         return Ok(());
+     };
++    let windows_checksum = windows_migration_checksum(recency_migration);
+     let migrations_table_exists = sqlx::query_scalar::<_, i64>(
+         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+     )
+@@ -81,7 +99,7 @@
+ SELECT 1
+ FROM _sqlx_migrations
+ WHERE version = ?
+-  AND checksum = ?
++  AND checksum IN (?, ?)
+   AND NOT EXISTS (
+       SELECT 1 FROM _sqlx_migrations WHERE version = ?
+   )
+@@ -89,6 +107,7 @@
+     )
+     .bind(38_i64)
+     .bind(recency_migration.checksum.as_ref())
++    .bind(windows_checksum.as_ref())
+     .bind(recency_migration.version)
+     .fetch_optional(pool)
+     .await?
+@@ -102,7 +121,7 @@
+ UPDATE _sqlx_migrations
+ SET version = ?, description = ?
+ WHERE version = ?
+-  AND checksum = ?
++  AND checksum IN (?, ?)
+   AND NOT EXISTS (
+       SELECT 1 FROM _sqlx_migrations WHERE version = ?
+   )
+@@ -112,6 +131,7 @@
+     .bind(recency_migration.description.as_ref())
+     .bind(38_i64)
+     .bind(recency_migration.checksum.as_ref())
++    .bind(windows_checksum.as_ref())
+     .bind(recency_migration.version)
+     .execute_with_busy_retry(pool)
+     .await?;
+diff --git a/codex-rs/state/src/sqlite.rs b/codex-rs/state/src/sqlite.rs
+--- a/codex-rs/state/src/sqlite.rs
++++ b/codex-rs/state/src/sqlite.rs
+@@ -12,6 +12,7 @@
+ 
+ use crate::DbTelemetry;
+ use crate::migrations::repair_legacy_recency_migration_version;
++use crate::migrations::windows_migration_checksum;
+ use crate::runtime::recovery::RuntimeDbInitError;
+ use crate::telemetry;
+ use crate::telemetry::DbKind;
+@@ -20,11 +21,15 @@
+ use log::LevelFilter;
+ use sqlx::ConnectOptions;
+ use sqlx::Error;
++use sqlx::SqliteConnection;
+ use sqlx::SqlitePool;
++use sqlx::migrate::Migrate;
++use sqlx::migrate::MigrateError;
+ use sqlx::migrate::Migrator;
+ use sqlx::sqlite::SqliteConnectOptions;
+ use sqlx::sqlite::SqlitePoolOptions;
+ use sqlx::sqlite::SqliteSynchronous;
++use std::collections::HashMap;
+ use std::path::Path;
+ use std::path::PathBuf;
+ use std::sync::Arc;
+@@ -43,6 +48,45 @@
+ use connection::JournalModePolicy;
+ use connection::connect_once;
+ use validation::SqliteQuickCheckManager;
++
++async fn run_compatible_migrations(
++    migrator: &Migrator,
++    connection: &mut SqliteConnection,
++) -> Result<(), MigrateError> {
++    connection
++        .ensure_migrations_table(&migrator.table_name)
++        .await?;
++    let applied = connection
++        .list_applied_migrations(&migrator.table_name)
++        .await?
++        .into_iter()
++        .map(|migration| (migration.version, migration.checksum))
++        .collect::<HashMap<_, _>>();
++
++    // Keep recorded checksums intact. Only the exact LF and CRLF forms of the
++    // embedded SQL are accepted. New Windows profiles use the official form.
++    let mut compatible = Migrator {
++        migrations: migrator.migrations.clone(),
++        ignore_missing: migrator.ignore_missing,
++        locking: migrator.locking,
++        no_tx: migrator.no_tx,
++        table_name: migrator.table_name.clone(),
++        create_schemas: migrator.create_schemas.clone(),
++    };
++    for (index, migration) in migrator.iter().enumerate() {
++        let recorded = applied.get(&migration.version);
++        if recorded == Some(&migration.checksum) || (recorded.is_none() && !cfg!(windows)) {
++            continue;
++        }
++        let windows_checksum = windows_migration_checksum(migration);
++        if recorded.is_none() || recorded == Some(&windows_checksum) {
++            compatible.migrations.to_mut()[index].checksum = windows_checksum;
++        }
++    }
++    compatible
++        .run_direct(/*target*/ None, connection, /*skip*/ false)
++        .await
++}
+ 
+ const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+ 
+@@ -419,10 +463,7 @@
+             // A current schema needs only a read lock, including when opened on NFS.
+             retry_on_busy(|| async {
+                 let mut transaction = pool.begin().await?;
+-                if let Err(error) = migrator
+-                    .run_direct(/*target*/ None, &mut *transaction, /*skip*/ false)
+-                    .await
+-                {
++                if let Err(error) = run_compatible_migrations(migrator, &mut transaction).await {
+                     transaction.rollback().await?;
+                     return Err(error.into());
+                 }
+diff --git a/codex-rs/state/src/sqlite_tests.rs b/codex-rs/state/src/sqlite_tests.rs
+--- a/codex-rs/state/src/sqlite_tests.rs
++++ b/codex-rs/state/src/sqlite_tests.rs
+@@ -4,6 +4,7 @@
+ use codex_utils_absolute_path::test_support::PathExt;
+ use pretty_assertions::assert_eq;
+ use sqlx::sqlite::SqliteAutoVacuum;
++use sqlx::migrate::MigrateError;
+ use sqlx::sqlite::SqliteConnectOptions;
+ use sqlx::sqlite::SqliteJournalMode;
+ use sqlx::sqlite::SqlitePoolOptions;
+@@ -29,6 +30,57 @@
+     transaction.rollback().await?;
+     reopened.close().await;
+     pool.close().await;
++    Ok(())
++}
++
++#[tokio::test]
++async fn opens_mixed_official_windows_and_archive_migration_checksums() -> anyhow::Result<()> {
++    let home = tempfile::TempDir::new()?;
++    let sqlite = SqliteConfig::new_for_testing(home.path().abs());
++    let migrator = crate::migrations::runtime_state_migrator();
++    let pool = sqlite.open_state_db(&migrator, /*telemetry_override*/ None).await?;
++
++    // Checksums of the pinned migrations as embedded by the previous AI Code
++    // Windows build (version 1, LF) and official Windows Codex (version 2, CRLF).
++    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1")
++        .bind(migrator.iter().next().unwrap().checksum.as_ref())
++        .execute(&pool)
++        .await?;
++    const OFFICIAL_CHECKSUM: &str =
++        "4F866D7ECD0E71D3BF2A0E9CF183761BB556DF69E244DBC9FA2ECC1BFD7278F340AAB8C1D31036BC39AACA03F73867DE";
++    let official = sqlx::query_scalar::<_, Vec<u8>>("SELECT unhex(?)")
++        .bind(OFFICIAL_CHECKSUM)
++        .fetch_one(&pool)
++        .await?;
++    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 2")
++        .bind(&official)
++        .execute(&pool)
++        .await?;
++    pool.close().await;
++
++    let reopened = sqlite.open_state_db(&migrator, /*telemetry_override*/ None).await?;
++    let checksums: Vec<Vec<u8>> = sqlx::query_scalar(
++        "SELECT checksum FROM _sqlx_migrations WHERE version IN (1, 2) ORDER BY version",
++    )
++    .fetch_all(&reopened)
++    .await?;
++    assert_eq!(
++        checksums,
++        vec![migrator.iter().next().unwrap().checksum.to_vec(), official]
++    );
++
++    sqlx::query("UPDATE _sqlx_migrations SET checksum = zeroblob(48) WHERE version = 1")
++        .execute(&reopened)
++        .await?;
++    reopened.close().await;
++    let error = sqlite
++        .open_state_db(&migrator, /*telemetry_override*/ None)
++        .await
++        .expect_err("an unrelated checksum must still be rejected");
++    assert!(error.chain().any(|cause| matches!(
++        cause.downcast_ref::<MigrateError>(),
++        Some(MigrateError::VersionMismatch(1))
++    )));
+     Ok(())
+ }
+ 
