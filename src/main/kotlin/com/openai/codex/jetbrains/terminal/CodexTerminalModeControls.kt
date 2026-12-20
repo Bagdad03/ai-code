@@ -140,7 +140,7 @@ internal fun terminalStatusText(
     now: ZonedDateTime = ZonedDateTime.now(),
     hideQuotas: Boolean = false,
 ): String {
-    val account = snapshot.accountEmail ?: "${profile.displayName} (email unavailable)"
+    val account = snapshot.accountEmail ?: profile.displayName
     val next = snapshot.nextMode?.let { "  ·  Next: ${it.displayName}" }.orEmpty()
     val status = "Account: $account  ·  ${snapshot.mode.displayName} mode$next"
     if (hideQuotas) return status

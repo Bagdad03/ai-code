@@ -43,16 +43,17 @@ class CodexTerminalControllerTest {
 
     @Test
     fun `opening a second account tab keeps the first account tab available`() {
-        controller.open(root, accountEmail = "primary@example.invalid")
+        controller.open(root, showAccountEmail = true)
         val first = factory.created.single().apply { connect("primary-thread") }
 
-        controller.open(root, CodexAccountProfile.SECONDARY, accountEmail = "second@example.invalid")
+        controller.open(root, CodexAccountProfile.SECONDARY)
         val second = factory.created.last().apply { connect("secondary-thread") }
 
         assertEquals(CodexAccountProfile.PRIMARY, first.profile)
         assertEquals(CodexAccountProfile.SECONDARY, second.profile)
-        assertEquals("primary@example.invalid", first.modes.snapshot().accountEmail)
-        assertEquals("second@example.invalid", second.modes.snapshot().accountEmail)
+        assertTrue(first.modes.showAccountEmail)
+        assertFalse(second.modes.showAccountEmail)
+        assertNull(second.modes.snapshot().accountEmail)
         assertEquals("AI Code 2 (Second account)", second.tabName)
         assertSame(second.modes, controller.activeModes())
         first.select()

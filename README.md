@@ -16,7 +16,7 @@ On Windows x64, **Update Codex to …** appears when the selected global npm ins
 
 Before opening a tab for an account whose organization requires managed HTTPS or GitLab, mark that account in AI Code settings. Apply this setting before first use or when moving an account to a managed workspace. AI Code also checks for a system requirements file, Windows Group Policy, managed GitLab proxy variables and cached enterprise policy. Packages with Bundled use its managed runtime for these profiles.
 
-Choose **Primary account** to use your existing Codex setup or **Second account** to use a separate Codex home at `~/.codex-ai-code-2`. Sign in to the second account from its terminal on first use. Each tab shows its account in its title. To resume a conversation, open a tab with the account you used to start it.
+Choose **Primary account** to use your existing Codex setup or **Second account** to use a separate Codex home at `~/.codex-ai-code-2`. Sign in to the second account from its terminal on first use. Each tab title shows the selected profile. Enable **Show the selected Codex account email in this tab** in the account chooser to also display its email in the IDEA terminal footer when available. To resume a conversation, open a tab with the account you used to start it.
 
 | Mode | Behavior |
 | --- | --- |

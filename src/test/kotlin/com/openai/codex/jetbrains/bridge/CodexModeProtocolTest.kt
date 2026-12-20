@@ -78,6 +78,8 @@ class CodexModeProtocolTest {
 
     @Test
     fun `updates the displayed email from Codex and discards stale reads after sign out`() {
+        val controller = CodexModeController(showAccountEmail = true)
+        val protocol = CodexModeProtocol(controller)
         val first = "first@example.invalid"
         val second = "second@example.invalid"
         val firstResult = """{"account":{"type":"chatgpt","email":"$first"}}"""
@@ -103,6 +105,14 @@ class CodexModeProtocolTest {
         assertEquals(second, controller.snapshot().accountEmail)
         read(13)
         reply(13, """{"account":{"type":"apiKey"}}""")
+        assertNull(controller.snapshot().accountEmail)
+    }
+
+    @Test
+    fun `does not retain the terminal account email without explicit consent`() {
+        protocol.clientMessage(message("""{"id":31,"method":"account/read"}"""))
+        protocol.serverMessage(message("""{"id":31,"result":{"account":{"type":"chatgpt","email":"private@example.invalid"}}}"""))
+
         assertNull(controller.snapshot().accountEmail)
     }
 

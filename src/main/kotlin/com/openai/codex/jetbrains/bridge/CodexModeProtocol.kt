@@ -92,7 +92,9 @@ internal class CodexModeProtocol(
             return ClientModeMessage(resetIdeaPromptOffers = true)
         }
         if (method == "account/read") {
-            if (!closed) JsonRpcMethodScanner.requestId(payload)?.let { pending.putIfAbsent(it, Request.Account) }
+            if (!closed && controller.showAccountEmail) {
+                JsonRpcMethodScanner.requestId(payload)?.let { pending.putIfAbsent(it, Request.Account) }
+            }
             return PASS_CLIENT
         }
         if (method == "account/rateLimits/read") {
