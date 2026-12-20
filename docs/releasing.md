@@ -11,6 +11,18 @@ AI Code 0.1.31.11 for Windows x86-64 uses System Codex and supports IntelliJ IDE
 - Review the remaining third-party licenses of both linked clients. The packages already include the pinned V8 and Ratatui notices. Repeat Plugin Verifier on the release artifacts and resolve the internal VCS and VFS API usages in file creation and Java rename before submission. [Internal API guidance](https://plugins.jetbrains.com/docs/intellij/api-internal.html)
 - Create the initial listing by uploading the first checked package manually. Upload the other platform package to the same listing in Stable. [Publication instructions](https://plugins.jetbrains.com/docs/intellij/publishing-plugin.html)
 
+## Build the Windows Marketplace candidate
+
+The Marketplace package uses the installed System Codex CLI. IntelliJ IDEA handles plugin updates in **Settings > Plugins**. The GitHub ZIP includes **Tools > Update AI Code from ZIP...** for updating from a downloaded archive.
+
+```powershell
+.\gradlew.bat "-PreviewIdePath=$ideaPath" '-PpluginVersion=0.1.32' `
+    '-PcodexComposerPlatform=windows-x86_64' '-PaiCodeReleaseTarget=marketplace' `
+    test buildPlugin verifyPlugin
+```
+
+The Marketplace ZIP is in `build/marketplace/distributions`. Use `compatibility/verify_windows_distribution.py` with the GitHub ZIP followed by the Marketplace ZIP to check the packaged actions, classes, and platform metadata.
+
 ## Build both platform packages
 
 Use JDK 25. The Windows x64 ZIP uses System Codex and blocks profiles requiring managed HTTPS or the managed GitLab proxy. For the Linux client, use the [Docker commands](../AGENTS.md) and pass `-e CARGO_PROFILE_RELEASE_OPT_LEVEL=s -e CARGO_PROFILE_RELEASE_LTO=thin`. The Linux ZIP includes that native client.
