@@ -12,6 +12,9 @@ import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
@@ -20,7 +23,6 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.newvfs.ManagingFS
-import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.psi.util.PsiModificationTracker
 import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBScrollPane
@@ -214,6 +216,9 @@ internal class JetBrainsJavaRenameReview(
     ): Boolean {
         val commandName = "Rename Java Class in AI Code"
         val manager = FileDocumentManager.getInstance()
+        val source = plan.files.first().file
+        val sourceDirectory = source.parent ?: renameProblem("The original Java file has no parent directory.")
+        val editorState = captureEditorState(source)
         val touched = mutableListOf<Pair<RenameBackup, String>>()
         var applied = false
         WriteCommandAction.runWriteCommandAction(project, commandName, null, Runnable {
@@ -237,12 +242,12 @@ internal class JetBrainsJavaRenameReview(
                         document.text != normalizeOpenDiffText(change.snapshot.content)) {
                         renameProblem("The file changed while the diff was open: ${change.path}")
                     }
-                    RenameBackup(change.file, document, bytes, document.text, manager.isDocumentUnsaved(document))
+                    RenameBackup(change.path, change.file, document, bytes, document.text, manager.isDocumentUnsaved(document))
                 }
                 try {
                     saveRename(plan, backups, edited, manager, touched)
                 } catch (error: Exception) {
-                    restoreRename(plan, touched, manager)
+                    restoreDocuments(touched, manager)
                     throw error
                 }
                 true
@@ -250,6 +255,7 @@ internal class JetBrainsJavaRenameReview(
         })
         if (!applied) return false
 
+        var movedSourceBytes: ByteArray? = null
         try {
             // Document saves can still be queued when the IDE write action ends.
             for ((backup, expected) in touched) {
@@ -259,10 +265,46 @@ internal class JetBrainsJavaRenameReview(
                     readOpenDiffDisk(path)?.content?.let(::normalizeOpenDiffText) != expected
                 ) renameProblem("IDEA did not persist the reviewed changes in $path.")
             }
+            val saved = source.contentsToByteArray(false)
+            if (!Files.isRegularFile(plan.source, NOFOLLOW_LINKS) ||
+                !Files.readAllBytes(plan.source).contentEquals(saved) ||
+                decodeOpenDiffDisk(saved)?.content?.let(::normalizeOpenDiffText) != edited.getValue(plan.source)
+            ) renameProblem("The original Java file changed during Apply.")
+
+            // A filesystem move followed by refresh keeps Git staging separate from the source approval.
+            Files.move(plan.source, plan.target)
+            movedSourceBytes = saved
+            sourceDirectory.refresh(false, false)
+            val renamed = LocalFileSystem.getInstance().findFileByNioFile(plan.target)
+                ?: renameProblem("IDEA did not find the renamed Java file.")
+            restoreEditorState(renamed, editorState)
         } catch (error: Exception) {
-            WriteCommandAction.runWriteCommandAction(project, commandName, null, Runnable {
-                restoreRename(plan, touched, manager)
-            })
+            val moveRollback = runCatching {
+                movedSourceBytes?.let { saved ->
+                    if (!Files.isRegularFile(plan.target, NOFOLLOW_LINKS) || !Files.readAllBytes(plan.target).contentEquals(saved)) {
+                        renameProblem("The renamed file changed after it was written: ${plan.target}")
+                    }
+                    Files.move(plan.target, plan.source)
+                    sourceDirectory.refresh(false, false)
+                }
+            }
+            val documentsToRestore = if (moveRollback.isSuccess) touched else touched.filter { it.first.path != plan.source }
+            val documentRollback = runCatching {
+                WriteCommandAction.runWriteCommandAction(project, commandName, null, Runnable {
+                    restoreDocuments(documentsToRestore, manager)
+                })
+                if (movedSourceBytes != null && moveRollback.isSuccess) {
+                    LocalFileSystem.getInstance().findFileByNioFile(plan.source)?.let { restoreEditorState(it, editorState) }
+                }
+            }
+            val moveError = moveRollback.exceptionOrNull()
+            val documentError = documentRollback.exceptionOrNull()
+            if (moveError != null || documentError != null) throw JavaRenameProblem(
+                "IDEA could not completely restore the Java rename: ${moveError?.message ?: documentError?.message}", error,
+            ).apply {
+                moveError?.let(::addSuppressed)
+                documentError?.let(::addSuppressed)
+            }
             throw JavaRenameProblem("IDEA could not persist the reviewed Java files. The rename was rolled back.", error)
         }
         return true
@@ -286,45 +328,57 @@ internal class JetBrainsJavaRenameReview(
             if (manager.isDocumentUnsaved(backup.document)) renameProblem("IDEA could not save ${change.path}.")
         }
         if (!Files.notExists(plan.target, NOFOLLOW_LINKS)) renameProblem("The new Java file appeared during Apply.")
-        val source = backups.first()
-        // VFS can already see the approved contents while the physical file still has its original bytes.
-        val saved = source.file.contentsToByteArray(false)
-        if (decodeOpenDiffDisk(saved)?.content?.let(::normalizeOpenDiffText) != edited.getValue(plan.source) ||
-            !source.matchesDisk(plan.source, saved)
-        ) renameProblem("The original Java file changed during Apply.")
-
-        // A source approval does not grant Git staging rights.
-        source.file.rename(VFileEvent.REFRESH_REQUESTOR, plan.target.fileName.toString())
     }
 
-    private fun restoreRename(
-        plan: JavaRenamePlan,
+    private fun restoreDocuments(
         touched: List<Pair<RenameBackup, String>>,
         manager: FileDocumentManager,
     ) {
-        val source = plan.files.first().file
         val rollbackErrors = mutableListOf<String>()
-        if (source.name != plan.source.fileName.toString()) {
-            runCatching { source.rename(VFileEvent.REFRESH_REQUESTOR, plan.source.fileName.toString()) }
-                .onFailure { rollbackErrors += plan.source.toString() }
-        }
         for ((backup, written) in touched.asReversed()) {
             runCatching {
-                val path = backup.file.toNioPath()
-                val saved = backup.file.contentsToByteArray(false)
+                val path = backup.path
+                val file = backup.file.takeIf { it.isValid && it.toNioPath() == path }
+                    ?: LocalFileSystem.getInstance().findFileByNioFile(path)
+                    ?: renameProblem("IDEA cannot find the file to restore: $path")
+                val document = if (file == backup.file) backup.document else manager.getDocument(file)
+                    ?: renameProblem("IDEA cannot restore the document: $path")
+                val saved = file.contentsToByteArray(false)
                 if (!backup.matchesDisk(path, saved)) renameProblem("The file changed after it was written: $path")
                 if (!saved.contentEquals(backup.bytes)) {
                     if (decodeOpenDiffDisk(saved)?.content?.let(::normalizeOpenDiffText) != written) {
                         renameProblem("The file changed after it was written: $path")
                     }
                     // Restore through VFS even if the approved write was still queued and disk is unchanged.
-                    backup.file.setBinaryContent(backup.bytes)
+                    file.setBinaryContent(backup.bytes)
                 }
-                manager.reloadFromDisk(backup.document, project)
-                if (backup.wasUnsaved) backup.document.setText(backup.text)
-            }.onFailure { rollbackErrors += backup.file.path }
+                manager.reloadFromDisk(document, project)
+                if (backup.wasUnsaved) document.setText(backup.text)
+            }.onFailure { rollbackErrors += backup.path.toString() }
         }
         if (rollbackErrors.isNotEmpty()) renameProblem("The rename failed and IDEA could not restore these files:\n${rollbackErrors.joinToString("\n")}")
+    }
+
+    private fun captureEditorState(file: VirtualFile): RenameEditorState? {
+        val manager = FileEditorManager.getInstance(project)
+        val editor = manager.getEditors(file).filterIsInstance<TextEditor>().firstOrNull()?.editor ?: return null
+        return RenameEditorState(
+            editor.caretModel.offset, editor.selectionModel.selectionStart, editor.selectionModel.selectionEnd,
+            editor.scrollingModel.horizontalScrollOffset, editor.scrollingModel.verticalScrollOffset,
+            file in manager.selectedFiles,
+        )
+    }
+
+    private fun restoreEditorState(file: VirtualFile, state: RenameEditorState?) {
+        if (state == null) return
+        val editor = FileEditorManager.getInstance(project)
+            .openTextEditor(OpenFileDescriptor(project, file, state.offset), state.selected)
+            ?: renameProblem("IDEA could not reopen the Java editor for ${file.name}.")
+        val length = editor.document.textLength
+        editor.selectionModel.setSelection(state.selectionStart.coerceAtMost(length), state.selectionEnd.coerceAtMost(length))
+        editor.caretModel.moveToOffset(state.offset.coerceAtMost(length))
+        editor.scrollingModel.scrollHorizontally(state.horizontalScroll)
+        editor.scrollingModel.scrollVertically(state.verticalScroll)
     }
 
     private fun modificationCount() = PsiModificationTracker.getInstance(project).modificationCount
@@ -337,7 +391,12 @@ internal class JetBrainsJavaRenameReview(
     private fun Throwable.renameMessage() = if (this is JavaRenameProblem) message.orEmpty()
     else "IDEA could not prepare or apply the Java rename."
 
-    private data class RenameBackup(val file: VirtualFile, val document: Document, val bytes: ByteArray, val text: String, val wasUnsaved: Boolean) {
+    private data class RenameEditorState(
+        val offset: Int, val selectionStart: Int, val selectionEnd: Int,
+        val horizontalScroll: Int, val verticalScroll: Int, val selected: Boolean,
+    )
+
+    private data class RenameBackup(val path: Path, val file: VirtualFile, val document: Document, val bytes: ByteArray, val text: String, val wasUnsaved: Boolean) {
         fun matchesDisk(path: Path, saved: ByteArray = bytes): Boolean {
             if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return false
             val disk = Files.readAllBytes(path)
