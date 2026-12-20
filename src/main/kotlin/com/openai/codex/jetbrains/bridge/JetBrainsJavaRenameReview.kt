@@ -31,6 +31,7 @@ import java.awt.Dimension
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import javax.swing.JComponent
 import javax.swing.JSplitPane
 import javax.swing.ListSelectionModel
@@ -248,6 +249,10 @@ internal class JetBrainsJavaRenameReview(
                     saveRename(plan, backups, edited, manager, touched)
                 } catch (error: Exception) {
                     restoreDocuments(touched, manager)
+                    editorState?.let { state ->
+                        FileEditorManager.getInstance(project).getEditors(source).filterIsInstance<TextEditor>()
+                            .firstOrNull()?.editor?.let { editor -> restoreEditorPosition(editor, state) }
+                    }
                     throw error
                 }
                 true
@@ -256,6 +261,7 @@ internal class JetBrainsJavaRenameReview(
         if (!applied) return false
 
         var movedSourceBytes: ByteArray? = null
+        var movedSourceIdentity: BasicFileAttributes? = null
         try {
             // Document saves can still be queued when the IDE write action ends.
             for ((backup, expected) in touched) {
@@ -272,8 +278,10 @@ internal class JetBrainsJavaRenameReview(
             ) renameProblem("The original Java file changed during Apply.")
 
             // A filesystem move followed by refresh keeps Git staging separate from the source approval.
+            val identity = Files.readAttributes(plan.source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             Files.move(plan.source, plan.target)
             movedSourceBytes = saved
+            movedSourceIdentity = identity
             sourceDirectory.refresh(false, false)
             val renamed = LocalFileSystem.getInstance().findFileByNioFile(plan.target)
                 ?: renameProblem("IDEA did not find the renamed Java file.")
@@ -281,7 +289,12 @@ internal class JetBrainsJavaRenameReview(
         } catch (error: Exception) {
             val moveRollback = runCatching {
                 movedSourceBytes?.let { saved ->
-                    if (!Files.isRegularFile(plan.target, NOFOLLOW_LINKS) || !Files.readAllBytes(plan.target).contentEquals(saved)) {
+                    val before = checkNotNull(movedSourceIdentity)
+                    val after = Files.readAttributes(plan.target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                    if (!after.isRegularFile || before.fileKey() != after.fileKey() ||
+                        before.creationTime() != after.creationTime() || before.lastModifiedTime() != after.lastModifiedTime() ||
+                        !Files.readAllBytes(plan.target).contentEquals(saved)
+                    ) {
                         renameProblem("The renamed file changed after it was written: ${plan.target}")
                     }
                     Files.move(plan.target, plan.source)
@@ -293,7 +306,7 @@ internal class JetBrainsJavaRenameReview(
                 WriteCommandAction.runWriteCommandAction(project, commandName, null, Runnable {
                     restoreDocuments(documentsToRestore, manager)
                 })
-                if (movedSourceBytes != null && moveRollback.isSuccess) {
+                if (moveRollback.isSuccess) {
                     LocalFileSystem.getInstance().findFileByNioFile(plan.source)?.let { restoreEditorState(it, editorState) }
                 }
             }
@@ -374,6 +387,10 @@ internal class JetBrainsJavaRenameReview(
         val editor = FileEditorManager.getInstance(project)
             .openTextEditor(OpenFileDescriptor(project, file, state.offset), state.selected)
             ?: renameProblem("IDEA could not reopen the Java editor for ${file.name}.")
+        restoreEditorPosition(editor, state)
+    }
+
+    private fun restoreEditorPosition(editor: com.intellij.openapi.editor.Editor, state: RenameEditorState) {
         val length = editor.document.textLength
         editor.selectionModel.setSelection(state.selectionStart.coerceAtMost(length), state.selectionEnd.coerceAtMost(length))
         editor.caretModel.moveToOffset(state.offset.coerceAtMost(length))
