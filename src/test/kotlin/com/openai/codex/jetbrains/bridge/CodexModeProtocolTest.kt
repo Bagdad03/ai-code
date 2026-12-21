@@ -12,9 +12,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeNoException
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -534,6 +536,56 @@ class CodexModeProtocolTest {
     }
 
     @Test
+    fun `history includes an explicitly selected external workspace`() {
+        val project = temporaryFolder.newFolder("project").toPath()
+        val working = temporaryFolder.newFolder("working").toPath()
+        val other = temporaryFolder.newFolder("other").toPath()
+        val protocol = CodexModeProtocol(controller, working, projectRoot = project)
+        protocol.clientMessage(message("""{"id":12,"method":"thread/list","params":{}}"""))
+
+        val page = protocol.serverMessage(message("""{"id":12,"result":{"data":[
+            {"id":"project","cwd":${JsonPrimitive(project.toString())},"source":"cli"},
+            {"id":"working","cwd":${JsonPrimitive(working.toString())},"source":"cli"},
+            {"id":"other","cwd":${JsonPrimitive(other.toString())},"source":"cli"}]}}"""))
+
+        val rows = requireNotNull(page.replacement).obj("result").getValue("data").jsonArray
+        assertEquals(listOf(JsonPrimitive("project"), JsonPrimitive("working")), rows.map { it.jsonObject["id"] })
+    }
+
+    @Test
+    fun `resume keeps the project boundary for a nested workspace`() {
+        val project = temporaryFolder.newFolder("project").toPath()
+        val outside = temporaryFolder.newFolder("outside").toPath()
+        val working = createLink(project.resolve("working"), outside)
+        val projectAlias = createLink(temporaryFolder.root.toPath().resolve("project-alias"), project)
+
+        for (root in listOf(project, projectAlias)) {
+            val protocol = CodexModeProtocol(CodexModeController(), working, projectRoot = root)
+            val probe = requestSavedDialog(protocol)
+
+            val verified = protocol.serverMessage(savedDialogMetadata(probe, working, "codex_cli_rs", JsonPrimitive("cli")))
+
+            assertTrue(verified.error?.obj("error")?.get("message").toString().contains("original project"))
+            assertNull(verified.upstreamRequest)
+        }
+    }
+
+    @Test
+    fun `resume recognizes the real path of the selected external workspace`() {
+        val project = temporaryFolder.newFolder("project").toPath()
+        val outside = temporaryFolder.newFolder("outside").toPath().toRealPath()
+        val working = createLink(temporaryFolder.root.toPath().resolve("working"), outside)
+        val protocol = CodexModeProtocol(controller, working, projectRoot = project)
+        val probe = requestSavedDialog(protocol)
+
+        val verified = protocol.serverMessage(savedDialogMetadata(probe, outside, "codex_cli_rs", JsonPrimitive("cli")))
+
+        assertNull(verified.error)
+        assertEquals(JsonPrimitive(working.toString()), verified.upstreamRequest?.obj("params")?.get("cwd"))
+        assertTrue(protocol.serverMessage(threadStartResponse(outside)).resumedThread)
+    }
+
+    @Test
     fun `restart refuses a fresh dialog or a different saved ID`() {
         val protocol = CodexModeProtocol(controller, resumeThreadId = "thread")
         protocol.clientMessage(message("""{"id":1,"method":"initialize","params":{}}"""))
@@ -579,6 +631,15 @@ class CodexModeProtocolTest {
         protocol.clientMessage(message("""{"id":1,"method":"initialize","params":{}}"""))
         protocol.serverMessage(message("""{"id":1,"result":{}}"""))
         return requireNotNull(protocol.clientMessage(message(RESUME_SAVED_DIALOG)).replacement?.get("id"))
+    }
+
+    private fun createLink(link: Path, target: Path): Path {
+        try {
+            Files.createSymbolicLink(link, target)
+        } catch (error: IOException) {
+            assumeNoException(error)
+        }
+        return link
     }
 
     private fun savedDialogMetadata(

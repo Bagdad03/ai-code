@@ -121,6 +121,7 @@ internal class JetBrainsCodexReviewTerminalLauncher(private val project: Project
 
     override fun hasLiveSession(projectRoot: Path): Boolean = controller.hasLiveSession(projectRoot)
     override fun hasOpenTabs(): Boolean = controller.hasOpenTabs()
+    override fun activeWorkingDirectory(): Path? = controller.activeWorkingDirectory()
 
     override fun stage(projectRoot: Path, text: String, selection: EditorSelection?): Boolean =
         controller.stage(projectRoot, text, selection)

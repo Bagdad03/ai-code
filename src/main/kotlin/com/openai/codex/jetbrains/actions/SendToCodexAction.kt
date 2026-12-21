@@ -24,7 +24,7 @@ class SendToCodexAction : AnAction(), DumbAware {
     override fun update(event: AnActionEvent) {
         val context = context(event)
         val hasLiveSession = context?.launcher?.let { launcher ->
-            runCatching { launcher.hasLiveSession(context.projectRoot) }.getOrDefault(false)
+            runCatching { launcher.hasLiveSession(context.workingDirectory) }.getOrDefault(false)
         } == true
         updateSendToCodexPresentation(
             presentation = event.presentation,
@@ -40,7 +40,7 @@ class SendToCodexAction : AnAction(), DumbAware {
         val context = context(event) ?: return
         val staged = runCatching {
             context.launcher?.stage(
-                context.projectRoot, "${context.reference} ", editorSelection(context.editor, context.projectRoot),
+                context.workingDirectory, "${context.reference} ", editorSelection(context.editor, context.workingDirectory),
             ) == true
         }.getOrDefault(false)
         if (!staged) {
@@ -58,10 +58,11 @@ class SendToCodexAction : AnAction(), DumbAware {
         val virtualFile = event.getData(CommonDataKeys.VIRTUAL_FILE)
             ?: FileDocumentManager.getInstance().getFile(editor.document)
             ?: return null
-        val projectRoot = project.basePath?.let(Path::of) ?: return null
+        val launcher = project.getService(CodexReviewTerminalLauncher::class.java)
+        val workingDirectory = launcher?.activeWorkingDirectory() ?: project.basePath?.let(Path::of) ?: return null
         val selection = editor.selectionModel
         val reference = CodexEditorReference.create(
-            projectRoot = projectRoot,
+            projectRoot = workingDirectory,
             file = Path.of(virtualFile.path),
             documentText = editor.document.immutableCharSequence,
             selectionStart = selection.selectionStart.takeIf { selection.hasSelection() },
@@ -69,10 +70,10 @@ class SendToCodexAction : AnAction(), DumbAware {
         ) ?: return null
         return EditorContext(
             project = project,
-            projectRoot = projectRoot,
+            workingDirectory = workingDirectory,
             editor = editor,
             reference = reference,
-            launcher = project.getService(CodexReviewTerminalLauncher::class.java),
+            launcher = launcher,
         )
     }
 
@@ -84,7 +85,7 @@ class SendToCodexAction : AnAction(), DumbAware {
 
     private data class EditorContext(
         val project: Project,
-        val projectRoot: Path,
+        val workingDirectory: Path,
         val editor: Editor,
         val reference: String,
         val launcher: CodexReviewTerminalLauncher?,

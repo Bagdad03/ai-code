@@ -12,3 +12,14 @@ out/
 compatibility/runtime/
 __pycache__/
 docs/superpowers/plans/2026-12-01-native-diff-feedback.md
+
+# Local workspace files and test artifacts.
+/.kotlin/
+/.agents/
+/skills-lock.json
+/codex-cli-review/
+/codex-acp-compact-decisions/
+/verification-*/
+/compatibility/PluginRepositorySmoke.java
+/compatibility/smoke_plugin_repository.py
+/docs/superpowers/plans/2026-12-20-windows-marketplace.md

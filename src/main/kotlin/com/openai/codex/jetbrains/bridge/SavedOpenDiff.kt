@@ -12,6 +12,12 @@ internal fun absoluteRolloutPath(value: String?): Path? = value?.let {
     runCatching { Path.of(it).takeIf(Path::isAbsolute)?.normalize() }.getOrNull()
 }
 
+internal fun Path.matchingDirectoryRoot(root: Path, realRoot: Path?): Path? = when {
+    startsWith(root) -> root
+    realRoot != null && startsWith(realRoot) -> realRoot
+    else -> null
+}
+
 /** Checks the saved tool contract using the local rollout returned by App Server. */
 internal fun hasSavedOpenDiff(rollout: Path, threadId: String, workspace: Path): Boolean {
     val name = rollout.fileName?.toString() ?: return false

@@ -9,6 +9,7 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.progress.EmptyProgressIndicator
@@ -17,6 +18,7 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.components.JBCheckBox
@@ -42,7 +44,7 @@ class OpenCodexTerminalAction : AnAction(), DumbAware {
 
     override fun actionPerformed(event: AnActionEvent) {
         val project = event.project ?: return
-        val projectRoot = project.basePath?.let(Paths::get)
+        val projectRoot = project.basePath?.let(Paths::get)?.toAbsolutePath()?.normalize()
         if (projectRoot == null) {
             notify(project, "Open a local project, then try Codex again.")
             return
@@ -54,15 +56,18 @@ class OpenCodexTerminalAction : AnAction(), DumbAware {
             return
         }
 
-        val dialog = AccountChooserDialog(project, projectRoot)
+        val roots = project.getService(CodexGitRootLookup::class.java)
+            ?.find(projectRoot, event.getData(CommonDataKeys.VIRTUAL_FILE))
+        val dialog = AccountChooserDialog(project, projectRoot, roots)
         dialog.show()
         val profile = CodexAccountProfile.entries.getOrNull(dialog.exitCode - DialogWrapper.NEXT_USER_EXIT_CODE) ?: return
-        openSelectedProfile(project, projectRoot, launcher, profile, dialog.showAccountEmail)
+        val workingDirectory = dialog.selectedDirectory ?: return
+        openSelectedProfile(project, workingDirectory, launcher, profile, dialog.showAccountEmail)
     }
 
     private fun openSelectedProfile(
         project: Project,
-        projectRoot: Path,
+        workingDirectory: Path,
         launcher: CodexReviewTerminalLauncher,
         profile: CodexAccountProfile,
         showAccountEmail: Boolean,
@@ -87,7 +92,7 @@ class OpenCodexTerminalAction : AnAction(), DumbAware {
                     InstallationDialog(project, message).show()
                     return
                 }
-                runCatching { launcher.open(projectRoot, profile, showAccountEmail, executable) }.onFailure {
+                runCatching { launcher.open(workingDirectory, profile, showAccountEmail, executable) }.onFailure {
                     Logger.getInstance(OpenCodexTerminalAction::class.java).warn("Could not start the AI Code terminal", it)
                     notify(project, it.message?.let(StringUtil::escapeXmlEntities) ?: "Could not start the AI Code terminal.")
                 }
@@ -124,18 +129,34 @@ private class InstallationDialog(project: Project, private val message: String) 
     }
 }
 
-private class AccountChooserDialog(private val project: Project, private val projectRoot: Path) : DialogWrapper(project) {
+private class AccountChooserDialog(
+    private val project: Project,
+    private val projectRoot: Path,
+    roots: CodexGitRoots?,
+) : DialogWrapper(project) {
     private val chooserConsent = JBCheckBox("Check sign-in and show both Codex account emails")
     private val emailCheckbox = JBCheckBox("Show the selected Codex account email in this tab")
+    private val directoryChooser = roots?.takeIf { it.directories.any { root -> root != projectRoot } }?.let { git ->
+        ComboBox((git.directories + listOf(projectRoot)).distinct().toTypedArray()).apply {
+            selectedItem = git.initialDirectory
+        }
+    }
     private val profileActions = CodexAccountProfile.entries.associateWith { profile ->
-        DialogWrapperExitAction(profile.displayName, NEXT_USER_EXIT_CODE + profile.ordinal)
+        DialogWrapperExitAction(profile.displayName, NEXT_USER_EXIT_CODE + profile.ordinal).apply {
+            isEnabled = selectedDirectory != null
+        }
     }
     private var accountCheck: EmptyProgressIndicator? = null
     val showAccountEmail: Boolean get() = emailCheckbox.isSelected
+    val selectedDirectory: Path?
+        get() = if (directoryChooser == null) projectRoot else directoryChooser.selectedItem as? Path
 
     init {
         title = "Open $AI_CODE_NAME"
         init()
+        directoryChooser?.addActionListener {
+            profileActions.values.forEach { it.isEnabled = selectedDirectory != null }
+        }
         chooserConsent.addItemListener {
             clearAccountCheck()
             if (chooserConsent.isSelected) startAccountCheck() else pack()
@@ -143,6 +164,10 @@ private class AccountChooserDialog(private val project: Project, private val pro
     }
 
     override fun createCenterPanel() = JPanel(GridLayout(0, 1, 0, 6)).apply {
+        directoryChooser?.let { chooser ->
+            add(JBLabel("Working directory").apply { labelFor = chooser })
+            add(chooser)
+        }
         add(JBLabel("Choose the Codex account for the new tab."))
         add(chooserConsent)
         add(JBLabel("These details are shown only in this chooser."))

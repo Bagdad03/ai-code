@@ -70,6 +70,9 @@ internal class CodexModeProtocol(
     private val workspace = workspaceRoot?.toAbsolutePath()?.normalize()
     private val project = projectRoot?.toAbsolutePath()?.normalize()
     private val projectRealPath = project?.let { runCatching { it.toRealPath() }.getOrNull() }
+    private val workspaceRealPath = if (workspace == project) projectRealPath else workspace?.let {
+        runCatching { it.toRealPath() }.getOrNull()
+    }
     private val pending = mutableMapOf<JsonPrimitive, Request>()
     private val reviews = mutableMapOf<JsonPrimitive, ReviewLease>()
     private val finishedTurns = mutableSetOf<TurnKey>()
@@ -891,12 +894,28 @@ internal class CodexModeProtocol(
     } ?: params
 
     private fun isWorkspace(value: String?): Boolean = workspace == null ||
-        value?.let { runCatching { Path.of(it).toAbsolutePath().normalize() == workspace }.getOrDefault(false) } == true
+        value?.let {
+            runCatching {
+                val directory = Path.of(it).toAbsolutePath().normalize()
+                directory == workspace || directory == workspaceRealPath
+            }.getOrDefault(false)
+        } == true
 
     private fun isProjectDirectory(value: String?): Boolean {
         val root = project ?: return true
-        val directory = absoluteRolloutPath(value)?.takeIf { it.startsWith(root) } ?: return false
-        val realRoot = projectRealPath ?: return Files.notExists(root, NOFOLLOW_LINKS)
+        val directory = absoluteRolloutPath(value) ?: return false
+        val projectMatch = directory.matchingDirectoryRoot(root, projectRealPath)
+        if (projectMatch != null) {
+            return isDirectoryUnder(directory, projectMatch, projectRealPath)
+        }
+        // A project can explicitly map a Git root outside its base directory.
+        val externalWorkspace = workspace?.takeIf { it.matchingDirectoryRoot(root, projectRealPath) == null } ?: return false
+        val workspaceMatch = directory.matchingDirectoryRoot(externalWorkspace, workspaceRealPath) ?: return false
+        return isDirectoryUnder(directory, workspaceMatch, workspaceRealPath)
+    }
+
+    private fun isDirectoryUnder(directory: Path, root: Path, realRoot: Path?): Boolean {
+        if (realRoot == null) return Files.notExists(root, NOFOLLOW_LINKS)
         // Older dialogs may have run in a directory that has since been deleted.
         // Check the nearest surviving ancestor so links cannot escape the project.
         return runCatching {

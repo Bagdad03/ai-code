@@ -19,6 +19,7 @@ internal interface CodexReviewTerminalLauncher {
 
     fun hasLiveSession(projectRoot: Path): Boolean
     fun hasOpenTabs(): Boolean
+    fun activeWorkingDirectory(): Path?
 
     fun stage(projectRoot: Path, text: String, selection: EditorSelection? = null): Boolean
 
@@ -54,16 +55,18 @@ internal enum class TerminalCommandState {
     UNKNOWN,
 }
 
+internal data class EditorSelectionTarget(val file: Path, val workingDirectory: Path)
+
 /** Tracks managed terminal tabs in order of selection, independently of editor focus. */
 internal class CodexTerminalController(
     private val sessionFactory: CodexTerminalSessionFactory,
-    private val onEditorSelectionTargetChanged: (Path?) -> Unit = {},
+    private val onEditorSelectionTargetChanged: (EditorSelectionTarget?) -> Unit = {},
 ) {
     private val tabs = linkedMapOf<Long, SessionRecord>()
     private val threads = ManagedCodexThreads()
     private val nextTab = AtomicLong()
     private var selectionRevision = 0L
-    private var editorSelectionTarget: Path? = null
+    private var editorSelectionTarget: EditorSelectionTarget? = null
 
     fun open(
         projectRoot: Path,
@@ -88,6 +91,7 @@ internal class CodexTerminalController(
 
     fun hasLiveSession(projectRoot: Path): Boolean = liveSession(projectRoot) != null
     fun hasOpenTabs(): Boolean = activeTab() != null
+    fun activeWorkingDirectory(): Path? = activeTab()?.projectRoot
 
     /**
      * Stages literal composer text in the selected running Codex session.
@@ -131,7 +135,8 @@ internal class CodexTerminalController(
     }
 
     private fun refreshEditorSelectionTarget() {
-        val target = activeTab()?.session?.editorSelectionFile
+        val tab = activeTab()
+        val target = tab?.session?.editorSelectionFile?.let { EditorSelectionTarget(it, tab.projectRoot) }
         if (target == editorSelectionTarget) return
         editorSelectionTarget = target
         onEditorSelectionTargetChanged(target)

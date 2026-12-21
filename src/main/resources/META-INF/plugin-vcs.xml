@@ -1,5 +1,7 @@
 <idea-plugin>
     <extensions defaultExtensionNs="com.intellij">
         <vcs.fileListenerIgnoredFilesProvider implementation="com.openai.codex.jetbrains.bridge.OpenDiffVcsIgnoredFilesProvider"/>
+        <projectService serviceInterface="com.openai.codex.jetbrains.actions.CodexGitRootLookup"
+                        serviceImplementation="com.openai.codex.jetbrains.actions.IdeaCodexGitRootLookup"/>
     </extensions>
 </idea-plugin>
