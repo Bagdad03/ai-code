@@ -23,6 +23,18 @@ val composerDir = providers.gradleProperty("codexComposerDir").orNull?.let { fil
 val composerPlatform = providers.gradleProperty("codexComposerPlatform")
     .getOrElse("windows-linux")
 val windowsSystemCodex = composerPlatform == "windows-x86_64"
+val releaseTarget = providers.gradleProperty("aiCodeReleaseTarget").getOrElse("zip")
+require(releaseTarget == "zip" || releaseTarget == "marketplace") {
+    "Set aiCodeReleaseTarget to zip or marketplace"
+}
+val marketplaceRelease = releaseTarget == "marketplace"
+if (marketplaceRelease) {
+    require(windowsSystemCodex) { "Marketplace releases require codexComposerPlatform=windows-x86_64" }
+    require(Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)").matches(project.version.toString())) {
+        "Marketplace releases require a three-part pluginVersion"
+    }
+    layout.buildDirectory.set(layout.projectDirectory.dir("build/marketplace"))
+}
 val windowsComposerFiles = listOf("windows-x86_64/codex.exe", "windows-x86_64/codex-code-mode-host.exe")
 val composerClients = when (composerPlatform) {
     "windows-linux" -> windowsComposerFiles + "linux-x86_64/codex"
@@ -74,9 +86,16 @@ java {
     }
 }
 
+if (!marketplaceRelease) {
+    sourceSets.named("main") {
+        java.srcDir("src/localZipUpdate/java")
+    }
+}
+
 kotlin {
     sourceSets.named("main") {
         kotlin.srcDir("src/full/kotlin")
+        if (!marketplaceRelease) kotlin.srcDir("src/localZipUpdate/kotlin")
     }
     sourceSets.named("test") {
         kotlin.srcDir("src/full/test")
@@ -93,7 +112,22 @@ intellijPlatform {
 
     pluginConfiguration {
         name = "AI Code"
-        version = if (marketplaceOs == null) project.version.toString() else "${project.version}-$composerPlatform"
+        version = if (marketplaceRelease || marketplaceOs == null) {
+            project.version.toString()
+        } else {
+            "${project.version}-$composerPlatform"
+        }
+        if (marketplaceRelease && project.version.toString() == "0.1.32") {
+            changeNotes = """
+                <p>First JetBrains Marketplace release for IntelliJ IDEA 2026.2 and 2026.3 on Windows x64. Requires an installed Codex CLI.</p>
+                <ul>
+                  <li>Install and update AI Code through <strong>Settings &gt; Plugins</strong>.</li>
+                  <li>Choose between two local Codex profiles. Opt in to display the selected account's email in the current tab.</li>
+                  <li>Applying or rolling back a Java class rename preserves the active tab and split editors. Rollback keeps any file independently created at the destination.</li>
+                  <li>Fixed Windows startup failures when the Codex terminal client is slow to connect.</li>
+                </ul>
+            """.trimIndent()
+        }
 
         vendor {
             name.set(providers.gradleProperty("pluginVendorName").orElse("AI Code contributors"))
@@ -118,6 +152,7 @@ tasks {
     named<PatchPluginXmlTask>("patchPluginXml") {
         inputs.property("aiCodeMarketplaceDependencies", marketplaceDependencies)
         inputs.property("aiCodeWindowsSystemCodex", windowsSystemCodex)
+        inputs.property("aiCodeMarketplaceRelease", marketplaceRelease)
         if (marketplaceDependencies.isNotEmpty()) {
             doLast {
                 val descriptor = outputFile.get().asFile
@@ -131,9 +166,14 @@ tasks {
                             "Profiles requiring managed HTTPS or a managed GitLab proxy are unsupported.",
                     )
                     val actions = root.getElementsByTagName("action")
-                    (0 until actions.length).map { actions.item(it) }.first {
-                        it.attributes.getNamedItem("id")?.nodeValue == "CodexReview.ConfigureGitLabRead"
-                    }.let { it.parentNode.removeChild(it) }
+                    val omittedActions = if (marketplaceRelease) {
+                        setOf("CodexReview.ConfigureGitLabRead", "CodexReview.UpdateFromZip")
+                    } else {
+                        setOf("CodexReview.ConfigureGitLabRead")
+                    }
+                    (0 until actions.length).map { actions.item(it) }.filter {
+                        it.attributes.getNamedItem("id")?.nodeValue in omittedActions
+                    }.forEach { it.parentNode.removeChild(it) }
                 }
                 if (marketplaceDependencies.isNotEmpty()) {
                     val dependencies = root.getElementsByTagName("dependencies").item(0)
@@ -158,7 +198,7 @@ tasks {
     named<Zip>("buildPlugin") {
         if (composerPlatform != "windows-linux") {
             archiveVersion.set(project.version.toString())
-            archiveClassifier.set(composerPlatform)
+            archiveClassifier.set(if (marketplaceRelease) "marketplace-$composerPlatform" else composerPlatform)
         }
         from("LICENSE", "NOTICE", "PRIVACY.md")
         if (windowsSystemCodex) {

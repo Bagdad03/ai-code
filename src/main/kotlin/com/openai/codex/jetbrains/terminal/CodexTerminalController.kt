@@ -15,7 +15,7 @@ internal enum class CodexAccountProfile(val displayName: String) {
 }
 
 internal interface CodexReviewTerminalLauncher {
-    fun open(projectRoot: Path, profile: CodexAccountProfile, accountEmail: String? = null, systemExecutable: Path? = null)
+    fun open(projectRoot: Path, profile: CodexAccountProfile, showAccountEmail: Boolean = false, systemExecutable: Path? = null)
 
     fun hasLiveSession(projectRoot: Path): Boolean
     fun hasOpenTabs(): Boolean
@@ -69,11 +69,11 @@ internal class CodexTerminalController(
         projectRoot: Path,
         profile: CodexAccountProfile = CodexAccountProfile.PRIMARY,
         factory: CodexTerminalSessionFactory = sessionFactory,
-        accountEmail: String? = null,
+        showAccountEmail: Boolean = false,
     ) {
         val root = projectRoot.toAbsolutePath().normalize()
         val id = nextTab.incrementAndGet()
-        val modes = CodexModeController(threads, accountEmail)
+        val modes = CodexModeController(threads, showAccountEmail)
         val tabName = "$AI_CODE_NAME $id (${profile.displayName})"
         val session = factory.create(root, tabName, modes, profile, { select(id) }, { remove(id) })
         synchronized(this) {

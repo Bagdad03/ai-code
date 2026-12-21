@@ -78,6 +78,8 @@ class CodexModeProtocolTest {
 
     @Test
     fun `updates the displayed email from Codex and discards stale reads after sign out`() {
+        val controller = CodexModeController(showAccountEmail = true)
+        val protocol = CodexModeProtocol(controller)
         val first = "first@example.invalid"
         val second = "second@example.invalid"
         val firstResult = """{"account":{"type":"chatgpt","email":"$first"}}"""
@@ -103,6 +105,14 @@ class CodexModeProtocolTest {
         assertEquals(second, controller.snapshot().accountEmail)
         read(13)
         reply(13, """{"account":{"type":"apiKey"}}""")
+        assertNull(controller.snapshot().accountEmail)
+    }
+
+    @Test
+    fun `does not retain the terminal account email without explicit consent`() {
+        protocol.clientMessage(message("""{"id":31,"method":"account/read"}"""))
+        protocol.serverMessage(message("""{"id":31,"result":{"account":{"type":"chatgpt","email":"private@example.invalid"}}}"""))
+
         assertNull(controller.snapshot().accountEmail)
     }
 
@@ -834,6 +844,71 @@ class CodexModeProtocolTest {
         assertTrue(controller.snapshot().canChange)
     }
 
+    @Test
+    fun `native reviews require read-only settings before starting an inline turn`() {
+        startThread()
+        for (mode in CodexMode.entries) {
+            assertTrue(controller.select(mode))
+            val settings = upstream(REVIEW_START)
+            assertEquals(JsonPrimitive("thread/settings/update"), settings["method"])
+            assertEquals(JsonPrimitive(8), settings["id"])
+            val params = checkNotNull(settings.obj("params"))
+            assertEquals(JsonPrimitive("thread"), params["threadId"])
+            assertEquals(JsonPrimitive("never"), params["approvalPolicy"])
+            assertEquals(JsonPrimitive("user"), params["approvalsReviewer"])
+            assertEquals(JsonPrimitive("readOnly"), params.obj("sandboxPolicy")?.get("type"))
+            assertEquals(JsonPrimitive(false), params.obj("sandboxPolicy")?.get("networkAccess"))
+            val expectedMode = if (mode == CodexMode.PLAN) "plan" else "default"
+            assertEquals(JsonPrimitive(expectedMode), params.obj("collaborationMode")?.get("mode"))
+            assertFalse(controller.snapshot().canSubmit)
+            assertNotNull(protocol.clientMessage(message(REVIEW_START.replace("\"id\":8", "\"id\":9"))).error)
+
+            val dispatch = protocol.serverMessage(message("""{"id":8,"result":{}}""")).upstreamRequest
+            assertEquals(JsonPrimitive("review/start"), dispatch?.get("method"))
+            assertEquals(JsonPrimitive("uncommittedChanges"), dispatch?.obj("params")?.obj("target")?.get("type"))
+            val turnId = "review-" + mode.name
+            val response = protocol.serverMessage(message(
+                """{"id":8,"result":{"reviewThreadId":"thread","turn":{"id":"$turnId","status":"inProgress"}}}""",
+            ))
+            assertFalse(response.stopRelay)
+            val worker = protocol.serverMessage(message(
+                """{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"review-worker","status":"inProgress"}}}""",
+            ))
+            assertFalse(worker.stopRelay)
+            protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"review-worker","status":"completed"}}}"""))
+            assertFalse(controller.snapshot().canSubmit)
+            assertEquals(TurnKey("thread", turnId), protocol.activeInterruptTarget())
+            assertFalse(protocol.mayForwardApproval("thread", turnId))
+            assertNull(protocol.reviewLease("thread", turnId))
+            assertNull(protocol.activeReadTurn(TurnKey("thread", turnId)))
+            protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"$turnId","status":"completed"}}}"""))
+            assertTrue(controller.snapshot().canSubmit)
+            assertEquals(mode, controller.snapshot().mode)
+        }
+    }
+
+    @Test
+    fun `review errors release the active dialog and detached and foreign reviews are rejected`() {
+        startThread()
+        assertNotNull(protocol.clientMessage(message(REVIEW_START.replace("\"threadId\":\"thread\"", "\"threadId\":\"other\""))).error)
+        assertNotNull(protocol.clientMessage(message(REVIEW_START.replace("\"delivery\":\"inline\"", "\"delivery\":\"detached\""))).error)
+        upstream(REVIEW_START)
+        val error = message("""{"id":8,"error":{"code":-32602,"message":"could not set review permissions"}}""")
+        assertNull(protocol.serverMessage(error).upstreamRequest)
+        assertTrue(controller.snapshot().canSubmit)
+        upstream(REVIEW_START)
+        assertNotNull(protocol.serverMessage(message("""{"id":8,"result":{}}""")).upstreamRequest)
+        protocol.serverMessage(error)
+        assertTrue(controller.snapshot().canSubmit)
+
+        upstream(REVIEW_START)
+        assertNotNull(protocol.serverMessage(message("""{"id":8,"result":{}}""")).upstreamRequest)
+        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"early-review","status":"completed"}}}"""))
+        assertFalse(controller.snapshot().canSubmit)
+        protocol.serverMessage(message("""{"id":8,"result":{"reviewThreadId":"thread","turn":{"id":"early-review","status":"inProgress"}}}"""))
+        assertTrue(controller.snapshot().canSubmit)
+    }
+
     private fun startThread() {
         upstream("""{"id":1,"method":"initialize","params":{}}""")
         protocol.serverMessage(message("""{"id":1,"result":{}}"""))
@@ -856,6 +931,7 @@ class CodexModeProtocolTest {
     }
 
     private companion object {
+        const val REVIEW_START = """{"id":8,"method":"review/start","params":{"threadId":"thread","delivery":"inline","target":{"type":"uncommittedChanges"}}}"""
         const val RESUME_SAVED_DIALOG = """{"id":2,"method":"thread/resume","params":{"threadId":"thread","path":"other","history":[]}}"""
     }
 

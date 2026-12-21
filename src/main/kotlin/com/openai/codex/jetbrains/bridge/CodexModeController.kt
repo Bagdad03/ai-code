@@ -70,7 +70,7 @@ internal class ManagedCodexThreads {
 /** State shared by one terminal tab, its relay, and the toolbar while the tab is selected. */
 internal class CodexModeController(
     private val threads: ManagedCodexThreads = ManagedCodexThreads(),
-    initialAccountEmail: String? = null,
+    val showAccountEmail: Boolean = false,
 ) {
     private var session: Any? = null
     private var selection = CodexMode.MANUAL
@@ -83,7 +83,7 @@ internal class CodexModeController(
     private var promptRevision = 0L
     private var ideaPromptActivity: IdeaPromptActivity? = null
     private var usage = CodexQuotaUsage()
-    private var accountEmail = initialAccountEmail
+    private var accountEmail: String? = null
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
     @Synchronized
@@ -94,7 +94,7 @@ internal class CodexModeController(
 
     @Synchronized
     fun updateAccountEmail(owner: Any, email: String?) {
-        if (session !== owner || accountEmail == email) return
+        if (!showAccountEmail || session !== owner || accountEmail == email) return
         accountEmail = email
         publishChange()
     }

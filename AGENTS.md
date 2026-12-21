@@ -39,6 +39,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Linux composer build failed' }
 
 ## JetBrains Marketplace
 
-- Build the Windows and Linux x86-64 packages separately with `codexComposerPlatform`. The Windows package uses System Codex and needs no composer directory. Use the same base release version for both. See [the release instructions](docs/releasing.md).
-- For compact release clients, use `CARGO_PROFILE_RELEASE_OPT_LEVEL=s` and `CARGO_PROFILE_RELEASE_LTO=thin` on both build hosts. Set those variables in the x64 Visual Studio developer shell and pass them with `-e` to the Linux Docker command. Keep both outputs for a release in a dedicated directory.
+- Build the Windows x86-64 package with `-PcodexComposerPlatform=windows-x86_64` and `-PaiCodeReleaseTarget=marketplace`. This target uses System Codex and updates AI Code through **Settings > Plugins**. See [the release instructions](docs/releasing.md).
+- Verify the same Marketplace ZIP against IDEA builds 262 and 263. The default `zip` target remains the GitHub release path, including the bundled build instructions above.
 - Keep the plugin ID stable and include the plugin's `LICENSE`, `NOTICE`, and `PRIVACY.md` alongside `lib/`. Preserve the bundled Codex client's separate notices and third-party licenses under `native/`.

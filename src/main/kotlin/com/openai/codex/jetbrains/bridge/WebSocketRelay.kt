@@ -292,12 +292,12 @@ internal class WebSocketRelay(
         }
     }
 
-    fun start() {
+    fun start(initialClientTimeoutMillis: Int = CONNECT_TIMEOUT_MILLIS) {
         gitStatusMcp?.start()
         executor.execute {
             try {
                 do {
-                    server.soTimeout = if (restarting == null) CONNECT_TIMEOUT_MILLIS else 0
+                    server.soTimeout = if (restarting == null) initialClientTimeoutMillis else 0
                     val client = server.accept()
                     try {
                         if (trackSocket(client)) runConnection(client, restarting)

@@ -27,12 +27,12 @@ class CodexTerminalModeControlsTest {
     @Test
     fun `footer distinguishes reported usage from unavailable limits`() {
         connect()
-        assertEquals("Account: Primary account (email unavailable)  ·  Manual mode  ·  5h —  ·  Week —", terminalStatusText(modes.snapshot(), CodexAccountProfile.PRIMARY))
+        assertEquals("Account: Primary account  ·  Manual mode  ·  5h —  ·  Week —", terminalStatusText(modes.snapshot(), CodexAccountProfile.PRIMARY))
 
         modes.updateUsage(owner) { CodexQuotaUsage(fiveHourUsedPercent = 0, weeklyUsedPercent = 38) }
         assertTrue(modes.select(CodexMode.AUTO))
 
-        assertEquals("Account: Primary account (email unavailable)  ·  Auto mode  ·  5h 0% used  ·  Week 38% used", terminalStatusText(modes.snapshot(), CodexAccountProfile.PRIMARY))
+        assertEquals("Account: Primary account  ·  Auto mode  ·  5h 0% used  ·  Week 38% used", terminalStatusText(modes.snapshot(), CodexAccountProfile.PRIMARY))
     }
 
     @Test
@@ -61,7 +61,7 @@ class CodexTerminalModeControlsTest {
         modes.cycle()
 
         assertEquals(
-            "Account: Second account (email unavailable)  ·  Manual mode  ·  Next: Auto edits",
+            "Account: Second account  ·  Manual mode  ·  Next: Auto edits",
             terminalStatusText(modes.snapshot(), CodexAccountProfile.SECONDARY, hideQuotas = true),
         )
     }

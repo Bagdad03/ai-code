@@ -11,30 +11,31 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
-import com.intellij.openapi.progress.util.ProgressIndicatorUtils.awaitWithCheckCanceled
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.concurrency.AppExecutorUtil
-import com.openai.codex.jetbrains.bridge.BundledCodexLaunch
 import com.openai.codex.jetbrains.settings.AiCodeSettings
-import com.openai.codex.jetbrains.settings.AppServerSelection
 import com.openai.codex.jetbrains.terminal.AI_CODE_NAME
-import com.openai.codex.jetbrains.terminal.CodexAccountLookupResult
+import com.openai.codex.jetbrains.terminal.CodexAccountCheck
 import com.openai.codex.jetbrains.terminal.CodexAccountProfile
 import com.openai.codex.jetbrains.terminal.CodexReviewTerminalLauncher
+import com.openai.codex.jetbrains.terminal.CodexSignInStatus
+import com.openai.codex.jetbrains.terminal.checkCodexAccount
 import com.openai.codex.jetbrains.terminal.findSystemCodex
-import com.openai.codex.jetbrains.terminal.lookupCodexAccountEmail
-import com.openai.codex.jetbrains.terminal.lookupWithAccountRetry
+import java.awt.GridLayout
 import java.nio.file.Path
 import java.nio.file.Paths
-import java.util.concurrent.CompletableFuture
 import javax.swing.Action
+import javax.swing.JPanel
+import javax.swing.SwingUtilities
 
 class OpenCodexTerminalAction : AnAction(), DumbAware {
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
@@ -53,67 +54,40 @@ class OpenCodexTerminalAction : AnAction(), DumbAware {
             return
         }
 
-        readAccountEmails(project, projectRoot, launcher)
+        val dialog = AccountChooserDialog(project, projectRoot)
+        dialog.show()
+        val profile = CodexAccountProfile.entries.getOrNull(dialog.exitCode - DialogWrapper.NEXT_USER_EXIT_CODE) ?: return
+        openSelectedProfile(project, projectRoot, launcher, profile, dialog.showAccountEmail)
     }
 
-    private fun readAccountEmails(project: Project, projectRoot: Path, launcher: CodexReviewTerminalLauncher) {
-        ProgressManager.getInstance().run(object : Task.Modal(project, "Reading Codex Account Emails", true) {
+    private fun openSelectedProfile(
+        project: Project,
+        projectRoot: Path,
+        launcher: CodexReviewTerminalLauncher,
+        profile: CodexAccountProfile,
+        showAccountEmail: Boolean,
+    ) {
+        ProgressManager.getInstance().run(object : Task.Modal(project, "Locating Codex CLI", true) {
             private var configuredPath = ""
-            private var systemExecutable: Path? = null
-            private lateinit var selections: Map<CodexAccountProfile, AppServerSelection>
-            private lateinit var results: Map<CodexAccountProfile, CodexAccountLookupResult>
+            private var requiresSystem = false
+            private var executable: Path? = null
 
             override fun run(indicator: ProgressIndicator) {
                 val settings = service<AiCodeSettings>()
                 configuredPath = settings.systemCodexPath
-                selections = CodexAccountProfile.entries.associateWith { settings.appServerSelection(it) }
-                if (selections.values.any { !it.requiresBundled }) {
-                    systemExecutable = runCatching { findSystemCodex(configuredPath) }.getOrNull()
-                }
-                val executor = AppExecutorUtil.getAppExecutorService()
-                val lookups = selections.mapValues { (profile, selection) ->
-                    val executable = if (selection.requiresBundled) BundledCodexLaunch.composer() else systemExecutable
-                    CompletableFuture.supplyAsync({
-                        if (executable == null) {
-                            when {
-                                !selection.requiresBundled -> CodexAccountLookupResult.Status.STARTUP_FAILED
-                                BundledCodexLaunch.systemOnly -> CodexAccountLookupResult.Status.MANAGED_READS_UNSUPPORTED
-                                else -> CodexAccountLookupResult.Status.BUNDLED_REQUIRED
-                            }
-                        } else {
-                            lookupWithAccountRetry { lookupCodexAccountEmail(projectRoot, profile, indicator, executable) }
-                        }
-                    }, executor)
-                }
-                results = lookups.mapValues { (_, lookup) -> awaitWithCheckCanceled(lookup, indicator) }
+                requiresSystem = !settings.appServerSelection(profile).requiresBundled
+                if (requiresSystem) executable = runCatching { findSystemCodex(configuredPath) }.getOrNull()
             }
 
             override fun onSuccess() {
                 if (project.isDisposed) return
-                val executable = systemExecutable
-                val ordinary = selections.filterValues { !it.requiresBundled }.keys
-                val bundled = selections.filterValues { it.requiresBundled }.keys
-                val ordinaryUnavailable = ordinary.isNotEmpty() && (executable == null || ordinary.all {
-                    results[it] in setOf(CodexAccountLookupResult.Status.STARTUP_FAILED,
-                        CodexAccountLookupResult.Status.STARTUP_TIMEOUT, CodexAccountLookupResult.Status.TRANSPORT_FAILED)
-                })
-                val path = executable?.toString() ?: configuredPath
-                val installationMessage = when {
-                    !ordinaryUnavailable -> null
-                    path.isBlank() -> "Install Codex CLI and reopen AI Code."
-                    else -> "Could not start Codex CLI at ${StringUtil.escapeXmlEntities(path)}. Check the executable and its version."
-                }
-                val profiles = CodexAccountProfile.entries.filter { !ordinaryUnavailable || it in bundled }
-                if (profiles.isEmpty() && installationMessage != null) {
-                    InstallationDialog(project, installationMessage).show()
+                if (requiresSystem && executable == null) {
+                    val message = if (configuredPath.isBlank()) "Install Codex CLI and reopen AI Code."
+                    else "Check the Codex CLI path in Settings > Tools > AI Code."
+                    InstallationDialog(project, message).show()
                     return
                 }
-                val labels = accountChooserLabels(results)
-                val dialog = AccountChooserDialog(project, profiles.map { labels[it.ordinal] }, installationMessage)
-                dialog.show()
-                val profile = profiles.getOrNull(dialog.exitCode - DialogWrapper.NEXT_USER_EXIT_CODE) ?: return
-                val accountEmail = (results.getValue(profile) as? CodexAccountLookupResult.Email)?.displayText
-                runCatching { launcher.open(projectRoot, profile, accountEmail, executable) }.onFailure {
+                runCatching { launcher.open(projectRoot, profile, showAccountEmail, executable) }.onFailure {
                     Logger.getInstance(OpenCodexTerminalAction::class.java).warn("Could not start the AI Code terminal", it)
                     notify(project, it.message?.let(StringUtil::escapeXmlEntities) ?: "Could not start the AI Code terminal.")
                 }
@@ -150,32 +124,69 @@ private class InstallationDialog(project: Project, private val message: String) 
     }
 }
 
-private class AccountChooserDialog(
-    project: Project,
-    private val labels: List<String>,
-    private val installationMessage: String?,
-) : DialogWrapper(project) {
+private class AccountChooserDialog(private val project: Project, private val projectRoot: Path) : DialogWrapper(project) {
+    private val chooserConsent = JBCheckBox("Check sign-in and show both Codex account emails")
+    private val emailCheckbox = JBCheckBox("Show the selected Codex account email in this tab")
+    private val profileActions = CodexAccountProfile.entries.associateWith { profile ->
+        DialogWrapperExitAction(profile.displayName, NEXT_USER_EXIT_CODE + profile.ordinal)
+    }
+    private var accountCheck: EmptyProgressIndicator? = null
+    val showAccountEmail: Boolean get() = emailCheckbox.isSelected
+
     init {
         title = "Open $AI_CODE_NAME"
         init()
+        chooserConsent.addItemListener {
+            clearAccountCheck()
+            if (chooserConsent.isSelected) startAccountCheck() else pack()
+        }
     }
 
-    override fun createCenterPanel() = JBLabel(installationMessage ?: "Choose the Codex account for the new tab.")
+    override fun createCenterPanel() = JPanel(GridLayout(0, 1, 0, 6)).apply {
+        add(JBLabel("Choose the Codex account for the new tab."))
+        add(chooserConsent)
+        add(JBLabel("These details are shown only in this chooser."))
+        add(emailCheckbox)
+        add(JBLabel("AI Code displays the email in the terminal footer until the tab closes."))
+    }
 
     override fun createActions(): Array<Action> {
-        val profiles = labels.mapIndexed { index, label ->
-            val actionText = label.replace("&", "&&").replace("_", "__")
-            DialogWrapperExitAction(actionText, NEXT_USER_EXIT_CODE + index)
-        }
+        val profiles = profileActions.values.toList()
         profiles.first().putValue(DEFAULT_ACTION, true)
-        val help = installationMessage?.let {
-            object : DialogWrapperAction("How to install Codex CLI") {
-                override fun doAction(e: java.awt.event.ActionEvent) { BrowserUtil.browse(CODEX_CLI_INSTALLATION) }
+        return (profiles + cancelAction).toTypedArray()
+    }
+
+    private fun startAccountCheck() {
+        val indicator = EmptyProgressIndicator()
+        accountCheck = indicator
+        for ((profile, action) in profileActions) {
+            getButton(action)?.text = "${profile.displayName} · Checking sign-in…"
+            AppExecutorUtil.getAppExecutorService().execute {
+                indicator.checkCanceled()
+                val settings = service<AiCodeSettings>()
+                val executable = if (settings.appServerSelection(profile).requiresBundled) null
+                else runCatching { findSystemCodex(settings.systemCodexPath) }.getOrNull()
+                val result = executable?.let { checkCodexAccount(projectRoot, profile, it, indicator) }
+                    ?: CodexAccountCheck(CodexSignInStatus.UNAVAILABLE)
+                SwingUtilities.invokeLater {
+                    if (accountCheck !== indicator || project.isDisposed) return@invokeLater
+                    val label = listOfNotNull(profile.displayName, result.email, result.status.displayText)
+                    getButton(action)?.text = label.joinToString(" · ")
+                    pack()
+                }
             }
         }
-        return (profiles + listOfNotNull(help) + cancelAction).toTypedArray()
+        pack()
+    }
+
+    private fun clearAccountCheck() {
+        accountCheck?.cancel()
+        accountCheck = null
+        for ((profile, action) in profileActions) getButton(action)?.text = profile.displayName
+    }
+
+    override fun dispose() {
+        clearAccountCheck()
+        super.dispose()
     }
 }
-
-internal fun accountChooserLabels(results: Map<CodexAccountProfile, CodexAccountLookupResult>): List<String> =
-    CodexAccountProfile.entries.map { profile -> "${profile.displayName} · ${results.getValue(profile).displayText}" }

@@ -52,7 +52,7 @@ internal class JetBrainsCodexReviewTerminalLauncher(private val project: Project
         JetBrainsTerminalSessionFactory(project, this, editorSelections), editorSelections::routeTo,
     )
 
-    override fun open(projectRoot: Path, profile: CodexAccountProfile, accountEmail: String?, systemExecutable: Path?) {
+    override fun open(projectRoot: Path, profile: CodexAccountProfile, showAccountEmail: Boolean, systemExecutable: Path?) {
         checkPluginUpdateReservation()
         val settings = service<AiCodeSettings>()
         val selection = settings.appServerSelection(profile)
@@ -75,11 +75,11 @@ internal class JetBrainsCodexReviewTerminalLauncher(private val project: Project
             val factory = JetBrainsTerminalSessionFactory(
                 project, this, editorSelections, executable, ::activeModes, controller::activeTabRevision,
             )
-            controller.open(projectRoot, profile, factory, accountEmail)
+            controller.open(projectRoot, profile, factory, showAccountEmail)
             return
         }
         if (!BundledCodexUpdates.enabled) {
-            controller.open(projectRoot, profile, accountEmail = accountEmail)
+            controller.open(projectRoot, profile, showAccountEmail = showAccountEmail)
             return
         }
 
@@ -92,7 +92,7 @@ internal class JetBrainsCodexReviewTerminalLauncher(private val project: Project
                 if (project.isDisposed || disposed.get()) return
                 runCatching {
                     checkPluginUpdateReservation()
-                    controller.open(projectRoot, profile, accountEmail = accountEmail)
+                    controller.open(projectRoot, profile, showAccountEmail = showAccountEmail)
                 }.onFailure { error ->
                     Logger.getInstance(JetBrainsCodexReviewTerminalLauncher::class.java)
                         .warn("Could not start the managed Codex terminal", error)
