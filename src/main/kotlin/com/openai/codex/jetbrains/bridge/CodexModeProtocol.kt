@@ -53,7 +53,7 @@ internal data class ServerModeMessage(
     val replacement: JsonObject? = null,
 )
 
-/** Pins the project mode at the two RPC boundaries that can create an executable turn. */
+/** Pins the project mode before starting an executable turn. */
 internal class CodexModeProtocol(
     private val controller: CodexModeController,
     workspaceRoot: Path? = null,
@@ -125,6 +125,7 @@ internal class CodexModeProtocol(
                 ClientModeMessage(replacement = listRequest)
             }
             "turn/start" -> startTurn(id, message, params)
+            "review/start" -> startNativeReview(id, message, params)
             "turn/steer" -> {
                 val turn = activeTurn
                 if (turn?.mode != null && turn.matches(params.stringAt("threadId"), params.stringAt("expectedTurnId"))) {
@@ -617,32 +618,35 @@ internal class CodexModeProtocol(
         activeTurn = turn
         pending[id] = Request.StartTurn(turn)
         val canWrite = selection in WRITE_MODES
-        val policy = buildJsonObject {
-            put("type", if (canWrite) "workspaceWrite" else "readOnly")
-            put("networkAccess", false)
-            if (canWrite) {
-                put("writableRoots", JsonArray(emptyList()))
-                put("excludeTmpdirEnvVar", false)
-                put("excludeSlashTmp", false)
-            }
+        val updated = pinWorkspace(params - "permissions") + mapOf(
+            "sandboxPolicy" to sandboxPolicy(canWrite),
+            "approvalPolicy" to JsonPrimitive(if (canWrite) "on-request" else "never"),
+            "approvalsReviewer" to JsonPrimitive(if (selection == CodexMode.AUTO) "auto_review" else "user"),
+            "collaborationMode" to collaborationMode(selection, model, effort, instructions),
+            "additionalContext" to turnContext(params, selection),
+        )
+        return rewrite(message, JsonObject(updated))
+    }
+
+    private fun sandboxPolicy(canWrite: Boolean): JsonObject = buildJsonObject {
+        put("type", if (canWrite) "workspaceWrite" else "readOnly")
+        put("networkAccess", false)
+        if (canWrite) {
+            put("writableRoots", JsonArray(emptyList()))
+            put("excludeTmpdirEnvVar", false)
+            put("excludeSlashTmp", false)
         }
-        val collaboration = buildJsonObject {
-            put("mode", if (selection == CodexMode.PLAN) "plan" else "default")
+    }
+
+    private fun collaborationMode(mode: CodexMode, model: String, effort: JsonElement, instructions: String?): JsonObject =
+        buildJsonObject {
+            put("mode", if (mode == CodexMode.PLAN) "plan" else "default")
             put("settings", buildJsonObject {
                 put("model", model)
                 put("reasoning_effort", effort)
                 put("developer_instructions", instructions?.let(::JsonPrimitive) ?: JsonNull)
             })
         }
-        val updated = pinWorkspace(params - "permissions") + mapOf(
-            "sandboxPolicy" to policy,
-            "approvalPolicy" to JsonPrimitive(if (canWrite) "on-request" else "never"),
-            "approvalsReviewer" to JsonPrimitive(if (selection == CodexMode.AUTO) "auto_review" else "user"),
-            "collaborationMode" to collaboration,
-            "additionalContext" to turnContext(params, selection),
-        )
-        return rewrite(message, JsonObject(updated))
-    }
 
     private fun withTerminalSelection(params: JsonObject): JsonObject {
         val thread = params.stringAt("threadId") ?: return params
@@ -704,6 +708,47 @@ internal class CodexModeProtocol(
         return PASS_CLIENT
     }
 
+    private fun startNativeReview(id: JsonPrimitive, message: JsonObject, params: JsonObject): ClientModeMessage {
+        val current = thread?.takeIf { it.id == params.stringAt("threadId") }
+            ?: return reject(id, "Start or resume a managed Codex dialog before reviewing changes.")
+        val delivery = params["delivery"]
+        if (delivery != null && delivery != JsonNull && delivery != JsonPrimitive("inline")) {
+            return reject(id, "Run the review in the current managed Codex dialog.")
+        }
+        val target = params.objectAt("target") ?: return reject(id, "Select a target for the Codex review.")
+        val selection = controller.beginTurn(owner, current.id)
+            ?: return reject(id, "Wait for the current Codex turn to finish before reviewing changes.")
+
+        // Review inherits the thread settings left by earlier turns. Confirm a read-only
+        // baseline before forwarding it. A mode-less turn blocks IDE write and approval callbacks.
+        val turn = TurnBinding(
+            current.id, null, current.model, current.effort ?: JsonNull, controller.snapshot().promptRevision,
+            nativeReview = true,
+        )
+        activeTurn = turn
+        val reviewParams = buildJsonObject {
+            put("threadId", current.id)
+            put("delivery", "inline")
+            put("target", target)
+        }
+        // Reuse the client ID for the settings request, then for the review after its acknowledgement.
+        pending[id] = Request.ReviewSettings(turn, JsonObject(message + ("params" to reviewParams)))
+        return ClientModeMessage(replacement = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("method", "thread/settings/update")
+            put("params", buildJsonObject {
+                put("threadId", current.id)
+                put("sandboxPolicy", sandboxPolicy(canWrite = false))
+                put("approvalPolicy", "never")
+                put("approvalsReviewer", "user")
+                put("collaborationMode", collaborationMode(
+                    selection, turn.model, turn.effort, current.developerInstructions.takeUnless { selection == CodexMode.PLAN },
+                ))
+            })
+        })
+    }
+
     private fun onResponse(id: JsonPrimitive, request: Request, result: JsonObject?): ServerModeMessage = when (request) {
         Request.Initialize -> {
             initialized = result != null
@@ -754,6 +799,16 @@ internal class CodexModeProtocol(
             if (result == null && activeTurn === request.turn) ServerModeMessage(cancelledTurn = finishTurn(request.turn))
             else PASS_SERVER
         }
+        is Request.ReviewSettings -> when {
+            activeTurn !== request.turn -> ServerModeMessage(
+                error = errorResponse(id, "The managed Codex dialog is no longer available for review."),
+            )
+            result == null -> ServerModeMessage(cancelledTurn = finishTurn(request.turn))
+            else -> {
+                pending[id] = Request.StartTurn(request.turn)
+                ServerModeMessage(upstreamRequest = request.review)
+            }
+        }
         is Request.StartTurn -> {
             val active = request.turn
             if (activeTurn !== active) {
@@ -764,12 +819,13 @@ internal class CodexModeProtocol(
                 val turn = result.objectAt("turn")
                 val turnId = turn?.stringAt("id")
                 when {
-                    turnId == null || (active.turnId != null && active.turnId != turnId) -> ServerModeMessage(
+                    turnId == null || (active.turnId != null && active.turnId != turnId) ||
+                        (active.nativeReview && result.stringAt("reviewThreadId") != active.threadId) -> ServerModeMessage(
                         error = errorResponse(id, "The Codex App Server did not return the expected turn. Restart the managed terminal."),
                         cancelledTurn = finishTurn(active),
                         stopRelay = true,
                     )
-                    turn.stringAt("status") in TERMINAL_TURN_STATUSES -> {
+                    turn.stringAt("status") in TERMINAL_TURN_STATUSES || active.completedBeforeResponse == turnId -> {
                         acceptTurn(active, turnId)
                         ServerModeMessage(cancelledTurn = finishTurn(active))
                     }
@@ -786,6 +842,9 @@ internal class CodexModeProtocol(
         if (thread?.id != threadId) return PASS_SERVER
         if (TurnKey(threadId, turnId) in finishedTurns) return PASS_SERVER
         val active = activeTurn
+        // App Server can relay its review worker's turn/started under the parent thread ID.
+        // Only the review/start response can bind the parent review turn.
+        if (active?.nativeReview == true) return PASS_SERVER
         if (active == null || (active.turnId != null && active.turnId != turnId)) return ServerModeMessage(stopRelay = true)
         acceptTurn(active, turnId)
         return PASS_SERVER
@@ -795,6 +854,10 @@ internal class CodexModeProtocol(
         if (TurnKey(threadId, turnId) in finishedTurns) return PASS_SERVER
         val active = activeTurn ?: return PASS_SERVER
         if (active.threadId != threadId || (active.turnId != null && active.turnId != turnId)) return PASS_SERVER
+        if (active.nativeReview && active.turnId == null) {
+            active.completedBeforeResponse = turnId
+            return PASS_SERVER
+        }
         acceptTurn(active, turnId)
         return ServerModeMessage(cancelledTurn = finishTurn(active))
     }
@@ -884,6 +947,7 @@ internal class CodexModeProtocol(
             val retries: Int = 0,
         ) : Request
         data class Compact(val turn: TurnBinding) : Request
+        data class ReviewSettings(val turn: TurnBinding, val review: JsonObject) : Request
         data class StartTurn(val turn: TurnBinding) : Request
     }
 
@@ -913,8 +977,10 @@ internal class CodexModeProtocol(
         val model: String,
         val effort: JsonElement,
         val promptRevision: Long,
+        val nativeReview: Boolean = false,
     ) {
         var turnId: String? = null
+        var completedBeforeResponse: String? = null
         var interruptId: JsonPrimitive? = null
         var stopFailed = false
         val lease = ReviewLease()
