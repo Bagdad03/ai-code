@@ -18,6 +18,8 @@ Before opening a tab for an account whose organization requires managed HTTPS or
 
 Choose **Primary account** to use your existing Codex setup or **Second account** to use a separate Codex home at `~/.codex-ai-code-2`. Sign in to the second account from its terminal on first use. Each tab title shows the selected profile. Enable **Show the selected Codex account email in this tab** in the account chooser to also display its email in the IDEA terminal footer when available. To resume a conversation, open a tab with the account you used to start it.
 
+Select **Check sign-in and show both Codex account emails** to see saved sign-in status and available email addresses on the profile buttons. You can choose a profile while the check runs. The option resets when you close the chooser.
+
 | Mode | Behavior |
 | --- | --- |
 | Manual | Codex reads the project and proposes individual text changes in editable IDE diffs. |
