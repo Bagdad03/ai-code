@@ -102,22 +102,24 @@ class CodexTerminalControllerTest {
 
     @Test
     fun `automatic editor context follows the selected tab and clears when the last tab closes`() {
-        val selections = mutableListOf<Path?>()
+        val selections = mutableListOf<EditorSelectionTarget?>()
         val routedController = CodexTerminalController(factory) { selections.add(it) }
         routedController.open(root)
         val first = factory.created.single()
-        routedController.open(root)
+        val nested = root.resolve("nested repository")
+        routedController.open(nested)
         val second = factory.created.last()
+        assertEquals(nested.toAbsolutePath(), routedController.activeWorkingDirectory())
 
         first.select()
+        assertEquals(root.toAbsolutePath(), routedController.activeWorkingDirectory())
         first.select()
         first.close()
         second.close()
 
-        assertEquals(
-            listOf(first.editorSelectionFile, second.editorSelectionFile, first.editorSelectionFile, second.editorSelectionFile, null),
-            selections,
-        )
+        val firstTarget = EditorSelectionTarget(checkNotNull(first.editorSelectionFile), root.toAbsolutePath())
+        val secondTarget = EditorSelectionTarget(checkNotNull(second.editorSelectionFile), nested.toAbsolutePath())
+        assertEquals(listOf(firstTarget, secondTarget, firstTarget, secondTarget, null), selections)
     }
 
     @Test

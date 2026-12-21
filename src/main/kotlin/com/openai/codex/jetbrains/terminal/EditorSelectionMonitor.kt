@@ -30,7 +30,7 @@ import javax.swing.SwingUtilities
 /** Observes the selected file editor even while the terminal has keyboard focus. */
 internal class EditorSelectionMonitor(private val project: Project) : Disposable {
     private val publisher = EditorSelectionPublisher()
-    private val destination = AtomicReference<Path?>()
+    private val destination = AtomicReference<EditorSelectionTarget?>()
     private val listeners = CopyOnWriteArrayList<(Editor?) -> Unit>()
 
     @Volatile
@@ -84,8 +84,8 @@ internal class EditorSelectionMonitor(private val project: Project) : Disposable
 
     fun isSelectingWithMouse(editor: Editor): Boolean = mouseSelecting === editor
 
-    fun routeTo(file: Path?) {
-        if (!disposed && destination.getAndSet(file) != file) refresh()
+    fun routeTo(target: EditorSelectionTarget?) {
+        if (!disposed && destination.getAndSet(target) != target) refresh()
     }
 
     private fun refresh() {
@@ -97,7 +97,8 @@ internal class EditorSelectionMonitor(private val project: Project) : Disposable
         }
         val editor = selectedMainEditor(project)
         document = editor?.document
-        publisher.publish(destination.get(), project.basePath?.let { editorSelection(editor, Path.of(it)) })
+        val target = destination.get()
+        publisher.publish(target?.file, target?.let { editorSelection(editor, it.workingDirectory) })
         listeners.forEach { it(editor) }
     }
 
