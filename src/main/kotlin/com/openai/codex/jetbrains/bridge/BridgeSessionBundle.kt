@@ -6,6 +6,7 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.newvfs.ManagingFS
 import com.intellij.util.concurrency.AppExecutorUtil
@@ -88,6 +89,9 @@ internal class BridgeSessionBundle private constructor(
     }
 
     companion object {
+        // The PowerShell launcher probes the CLI, generates its schema and starts App Server before TUI connects.
+        private const val WINDOWS_SYSTEM_CLIENT_TIMEOUT_MILLIS = 120_000
+
         fun create(
             project: Project,
             root: Path,
@@ -218,7 +222,11 @@ internal class BridgeSessionBundle private constructor(
                     useSystemAppServer,
                     composer != null,
                 )
-                relay.start()
+                if (useSystemAppServer && SystemInfo.isWindows) {
+                    relay.start(initialClientTimeoutMillis = WINDOWS_SYSTEM_CLIENT_TIMEOUT_MILLIS)
+                } else {
+                    relay.start()
+                }
                 return bundle
             } catch (error: Exception) {
                 relayToClose?.close()

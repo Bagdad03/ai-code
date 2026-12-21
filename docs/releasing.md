@@ -1,57 +1,65 @@
 # Releasing AI Code
 
-## GitHub Releases
+## Windows x86-64 release targets
 
-AI Code 0.1.31.11 for Windows x86-64 uses System Codex and supports IntelliJ IDEA 2026.2 and 2026.3. Attach the checked Windows ZIP to the GitHub release for the matching `v0.1.31.11` tag. Keep the upstream attribution and Apache 2.0 license in the source and archive.
+Both Windows ZIPs use an installed System Codex CLI (`codex.exe` or `codex.cmd`) and support IntelliJ IDEA 2026.2 and 2026.3 (builds `262` through `263.*`). Profiles requiring managed HTTPS or a managed GitLab proxy are unsupported on Windows. The plugin ID is `dev.codexreview.cli` for both targets.
 
-## Future JetBrains Marketplace listing
+| Target | Distribution | AI Code plugin updates |
+| --- | --- | --- |
+| `marketplace` | Windows x86-64 ZIP for the free Stable listing | **Settings > Plugins**. Restart IDEA when prompted. |
+| `zip` (default) | GitHub Releases ZIP | **Tools > Update AI Code from ZIP...**. AI Code attempts rollback if activation fails. |
 
-- Keep the plugin ID `dev.codexreview.cli`. The planned free Stable listing uses separate packages per supported platform. Apple Silicon has its own [build and validation plan](plans/macos-arm64.md).
-- Check the proposed name and plugin ID in Marketplace before submission. Fill in the publisher's name, public website and contact email. Link the public repository, `LICENSE` and [privacy information](../PRIVACY.md) from the listing. Limit the compatible IDEs to IntelliJ IDEA in General Information and confirm how the account chooser's local email lookup meets the Marketplace consent requirement.
-- Review the remaining third-party licenses of both linked clients. The packages already include the pinned V8 and Ratatui notices. Repeat Plugin Verifier on the release artifacts and resolve the internal VCS and VFS API usages in file creation and Java rename before submission. [Internal API guidance](https://plugins.jetbrains.com/docs/intellij/api-internal.html)
-- Create the initial listing by uploading the first checked package manually. Upload the other platform package to the same listing in Stable. [Publication instructions](https://plugins.jetbrains.com/docs/intellij/publishing-plugin.html)
+The **Update Codex to …** button updates an eligible System Codex npm installation in either target. It operates independently of AI Code plugin updates.
 
-## Build the Windows Marketplace candidate
+## Build and verify Windows ZIPs
 
-The Marketplace package uses the installed System Codex CLI. IntelliJ IDEA handles plugin updates in **Settings > Plugins**. The GitHub ZIP includes **Tools > Update AI Code from ZIP...** for updating from a downloaded archive.
+Use JDK 25 and build against an installed IDEA 2026.2. Set `$version` to the release version and `$ideaPath` to the IDEA installation directory. The Marketplace ZIP has the plain plugin version. The GitHub descriptor appends `-windows-x86_64`.
 
 ```powershell
-.\gradlew.bat "-PreviewIdePath=$ideaPath" '-PpluginVersion=0.1.32' `
+$ideaPath = 'C:\path\to\IntelliJ IDEA 2026.2'
+$version = '0.1.32'
+
+.\gradlew.bat "-PreviewIdePath=$ideaPath" "-PpluginVersion=$version" `
     '-PcodexComposerPlatform=windows-x86_64' '-PaiCodeReleaseTarget=marketplace' `
+    test buildPlugin verifyPlugin
+if ($LASTEXITCODE -ne 0) { throw 'Marketplace build or verification failed' }
+
+.\gradlew.bat "-PreviewIdePath=$ideaPath" "-PpluginVersion=$version" `
+    '-PcodexComposerPlatform=windows-x86_64' '-PaiCodeReleaseTarget=zip' `
+    test buildPlugin verifyPlugin
+if ($LASTEXITCODE -ne 0) { throw 'GitHub build or verification failed' }
+
+$marketplaceZip = "build/marketplace/distributions/codex-cli-review-$version-marketplace-windows-x86_64.zip"
+$githubZip = "build/distributions/codex-cli-review-$version-windows-x86_64.zip"
+python compatibility/verify_windows_distribution.py $githubZip $marketplaceZip
+```
+
+The archive check covers the Windows x86-64 dependencies, `system-codex-only`, absence of bundled binaries, and the expected ZIP updater action and classes for each target. Keep [LICENSE](../LICENSE), upstream attribution in [NOTICE](../NOTICE), and [PRIVACY.md](../PRIVACY.md) alongside `lib/`.
+
+Use [Plugin Verifier](https://plugins.jetbrains.com/docs/intellij/verifying-plugin-compatibility.html) on the exact candidate ZIP against both IDEA builds. The Gradle task checks the IDEA installation selected for the build. Use the standalone verifier to check the same archive against the other IDEA version.
+
+In isolated Windows profiles for both IDEA versions, verify CLI discovery and the installation link when Codex is absent, both Codex profiles, explicit email consent, a configured `codex.cmd` path, and `/resume`. Check that managed profiles are blocked before launch. Include a delayed first TUI connection and the applicable plugin update path in the release checks.
+
+## Publish the Windows Marketplace build
+
+1. Confirm the name **AI Code** and plugin ID `dev.codexreview.cli` in the Marketplace account. Create or select the Vendor Profile, declare the applicable trader status, and accept the Developer Agreement. [First upload](https://plugins.jetbrains.com/docs/marketplace/uploading-a-new-plugin.html)
+2. Set the public vendor name, website, and support email with the machine-local Gradle properties `pluginVendorName`, `pluginVendorUrl`, and `pluginVendorEmail`. Write English change notes for the release. Prepare the listing with links to the matching public source, the Apache 2.0 license, the privacy policy, and the support channel.
+3. Build the final `marketplace` ZIP and sign it with [Marketplace ZIP Signer](https://plugins.jetbrains.com/docs/intellij/plugin-signing.html). Keep the signing key and its credentials outside the repository. Verify the signature and record the SHA-256 of the signed ZIP. Run Plugin Verifier on that ZIP against builds 262 and 263.
+4. Upload the signed ZIP manually with **Upload plugin** as a free Stable release for Windows x86-64. Limit the listing to IntelliJ IDEA in **General Information**. After approval, test installation and updates in **Settings > Plugins** on both IDEA versions. When updating a prior disk install, check the selected update source and confirm that `/resume` opens its saved conversations.
+
+## GitHub Releases and other ZIP builds
+
+Attach the verified GitHub Windows ZIP to the release for the matching `v<version>` tag. For Windows x64, **Tools > Update AI Code from ZIP...** activates a newer System Codex ZIP in the same IDEA process. Use **Install Plugin from Disk** to move from older Bundled packages to the first System Codex release.
+
+For a GitHub update check, build two increasing versions with the same plugin ID. In each supported IDEA build, finish requests and close all AI Code tabs before selecting the newer file. Confirm that the IDEA process and project stay open, both profiles can resume their sessions, and a later normal start removes the old installation. Test failed activation and rollback to the previous version.
+
+For the separate Linux x86-64 ZIP, follow the [native Linux build instructions](../AGENTS.md#universal-plugin-zip). Use `CARGO_PROFILE_RELEASE_OPT_LEVEL=s` and `CARGO_PROFILE_RELEASE_LTO=thin` for the native release build, then package the native client with the default `zip` target.
+
+```powershell
+$composerDir = 'build/native-codex/dist'
+.\gradlew.bat "-PreviewIdePath=$ideaPath" "-PpluginVersion=$version" `
+    '-PcodexComposerPlatform=linux-x86_64' "-PcodexComposerDir=$composerDir" `
     test buildPlugin verifyPlugin
 ```
 
-The Marketplace ZIP is in `build/marketplace/distributions`. Use `compatibility/verify_windows_distribution.py` with the GitHub ZIP followed by the Marketplace ZIP to check the packaged actions, classes, and platform metadata.
-
-## Build both platform packages
-
-Use JDK 25. The Windows x64 ZIP uses System Codex and blocks profiles requiring managed HTTPS or the managed GitLab proxy. For the Linux client, use the [Docker commands](../AGENTS.md) and pass `-e CARGO_PROFILE_RELEASE_OPT_LEVEL=s -e CARGO_PROFILE_RELEASE_LTO=thin`. The Linux ZIP includes that native client.
-
-Machine-local Gradle properties `pluginVendorName`, `pluginVendorUrl`, and `pluginVendorEmail` can supply the public metadata for the publisher. Keep personal configuration and credentials outside the repository. Run the following from the project root for the desired platform.
-
-```powershell
-$ideaPath = 'C:\path\to\IntelliJ IDEA'
-$version = '0.1.31.11'
-.\gradlew.bat "-PreviewIdePath=$ideaPath" "-PpluginVersion=$version" `
-    '-PcodexComposerPlatform=windows-x86_64' test buildPlugin verifyPlugin
-
-$composerDir = 'build/native-codex/dist'
-.\gradlew.bat "-PreviewIdePath=$ideaPath" "-PpluginVersion=$version" `
-    '-PcodexComposerPlatform=linux-x86_64' "-PcodexComposerDir=$composerDir" test buildPlugin verifyPlugin
-```
-
-The outputs in `build/distributions` end in `-windows-x86_64.zip` and `-linux-x86_64.zip`. Each descriptor includes its operating system, x86-64 architecture and platform-specific version. Check that the Windows ZIP has `system-codex-only` alongside `lib/` and has no `native/` directory. The Linux client needs an executable file mode of `0755` and its licenses under `native/`. Use Plugin Verifier with IDEA 262 and 263 for each supported OS and install each archive on its matching OS before uploading it. [OS-specific versions](https://plugins.jetbrains.com/docs/marketplace/os-architecture-specific-plugin-versions.html)
-
-## Verify the official Codex runtime on Windows x64
-
-Install the plugin in IDEA 262 and 263. Start with Codex CLI unavailable on IDEA's PATH and verify the link to the installation instructions. Make the CLI available and verify both accounts, an explicit path, the Windows `codex.cmd` wrapper, and `/resume`. Verify that managed settings block the affected profiles before launch.
-
-Update the installed Codex CLI through its package manager. Bundled builds use the patched native binaries from the packaging instructions.
-
-## Verify local updates on Windows
-
-**Tools > Update AI Code from ZIP...** is a supported manual update path between Windows x64 System Codex builds. IDEA activates the newer ZIP in the same process, and AI Code attempts to restore the previous version if activation fails.
-
-Use **Install Plugin from Disk** to move from older Bundled packages to the first System Codex package. To verify the ZIP updater, use two System Codex releases with the same plugin ID and increasing versions. The updater chooses a new installation directory from the package version.
-
-On each supported IDEA build, finish requests and close all AI Code tabs before selecting the newer ZIP. Confirm that the same IDEA process and project remain open, both profiles can resume their original sessions, and a later normal start removes the previous installation. Test a failed activation and confirm that the previous version loads again.
+The Linux ZIP in `build/distributions` includes the native client with mode `0755` and its licenses under `native/`. See the separate [macOS ARM64 build instructions](plans/macos-arm64.md) for that target.

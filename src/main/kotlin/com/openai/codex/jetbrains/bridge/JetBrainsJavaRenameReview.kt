@@ -12,14 +12,12 @@ import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.fileEditor.FileEditorManager
-import com.intellij.openapi.fileEditor.OpenFileDescriptor
-import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.newvfs.ManagingFS
@@ -31,6 +29,8 @@ import java.awt.Dimension
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import javax.swing.JComponent
 import javax.swing.JSplitPane
@@ -219,8 +219,9 @@ internal class JetBrainsJavaRenameReview(
         val manager = FileDocumentManager.getInstance()
         val source = plan.files.first().file
         val sourceDirectory = source.parent ?: renameProblem("The original Java file has no parent directory.")
-        val editorState = captureEditorState(source)
+        val editors = JavaRenameEditors(project, source)
         val touched = mutableListOf<Pair<RenameBackup, String>>()
+        var sourceBackup: RenameBackup? = null
         var applied = false
         WriteCommandAction.runWriteCommandAction(project, commandName, null, Runnable {
             applied = commit {
@@ -245,14 +246,12 @@ internal class JetBrainsJavaRenameReview(
                     }
                     RenameBackup(change.path, change.file, document, bytes, document.text, manager.isDocumentUnsaved(document))
                 }
+                sourceBackup = backups.first()
                 try {
                     saveRename(plan, backups, edited, manager, touched)
                 } catch (error: Exception) {
                     restoreDocuments(touched, manager)
-                    editorState?.let { state ->
-                        FileEditorManager.getInstance(project).getEditors(source).filterIsInstance<TextEditor>()
-                            .firstOrNull()?.editor?.let { editor -> restoreEditorPosition(editor, state) }
-                    }
+                    editors.restorePositions(source)
                     throw error
                 }
                 true
@@ -262,6 +261,7 @@ internal class JetBrainsJavaRenameReview(
 
         var movedSourceBytes: ByteArray? = null
         var movedSourceIdentity: BasicFileAttributes? = null
+        var windowsSource: WindowsJavaRenameFile? = null
         try {
             // Document saves can still be queued when the IDE write action ends.
             for ((backup, expected) in touched) {
@@ -277,48 +277,68 @@ internal class JetBrainsJavaRenameReview(
                 decodeOpenDiffDisk(saved)?.content?.let(::normalizeOpenDiffText) != edited.getValue(plan.source)
             ) renameProblem("The original Java file changed during Apply.")
 
+            editors.keepEmptySplitsOpen()
             // A filesystem move followed by refresh keeps Git staging separate from the source approval.
-            val identity = Files.readAttributes(plan.source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            if (SystemInfo.isWindows) {
+                windowsSource = runCatching { WindowsJavaRenameFile.track(plan.source) }.getOrNull()
+            } else {
+                movedSourceIdentity = Files.readAttributes(plan.source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            }
             Files.move(plan.source, plan.target)
             movedSourceBytes = saved
-            movedSourceIdentity = identity
             sourceDirectory.refresh(false, false)
             val renamed = LocalFileSystem.getInstance().findFileByNioFile(plan.target)
                 ?: renameProblem("IDEA did not find the renamed Java file.")
-            restoreEditorState(renamed, editorState)
+            editors.restoreEditorState(renamed)
         } catch (error: Exception) {
-            val moveRollback = runCatching {
-                movedSourceBytes?.let { saved ->
-                    val before = checkNotNull(movedSourceIdentity)
-                    val after = Files.readAttributes(plan.target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-                    if (!after.isRegularFile || before.fileKey() != after.fileKey() ||
-                        before.creationTime() != after.creationTime() || before.lastModifiedTime() != after.lastModifiedTime() ||
-                        !Files.readAllBytes(plan.target).contentEquals(saved)
-                    ) {
-                        renameProblem("The renamed file changed after it was written: ${plan.target}")
+            val moveError = movedSourceBytes?.let { saved ->
+                runCatching {
+                    if (SystemInfo.isWindows) {
+                        val original = windowsSource ?: renameProblem("IDEA could not verify the destination's file identity.")
+                        original.moveBack(plan.target, plan.source, saved)
+                    } else {
+                        val before = checkNotNull(movedSourceIdentity)
+                        val after = Files.readAttributes(plan.target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                        if (!after.isRegularFile || before.fileKey() == null || before.fileKey() != after.fileKey() ||
+                            before.creationTime() != after.creationTime() || before.lastModifiedTime() != after.lastModifiedTime() ||
+                            !Files.readAllBytes(plan.target).contentEquals(saved)
+                        ) renameProblem("The destination changed after Apply: ${plan.target}")
+                        Files.move(plan.target, plan.source)
                     }
-                    Files.move(plan.target, plan.source)
-                    sourceDirectory.refresh(false, false)
-                }
+                }.exceptionOrNull()
             }
-            val documentsToRestore = if (moveRollback.isSuccess) touched else touched.filter { it.first.path != plan.source }
+            val sourceError = runCatching {
+                if (moveError != null) {
+                    // Recover the source independently. Either name may now belong to someone else.
+                    Files.write(plan.source, checkNotNull(sourceBackup).bytes, CREATE_NEW, WRITE)
+                }
+                if (movedSourceBytes != null) sourceDirectory.refresh(false, false)
+            }.exceptionOrNull()
+            val documentsToRestore = if (sourceError == null) touched else touched.filter { it.first.path != plan.source }
             val documentRollback = runCatching {
                 WriteCommandAction.runWriteCommandAction(project, commandName, null, Runnable {
                     restoreDocuments(documentsToRestore, manager)
                 })
-                if (moveRollback.isSuccess) {
-                    LocalFileSystem.getInstance().findFileByNioFile(plan.source)?.let { restoreEditorState(it, editorState) }
+                if (sourceError == null) {
+                    LocalFileSystem.getInstance().findFileByNioFile(plan.source)?.let(editors::restoreEditorState)
                 }
             }
-            val moveError = moveRollback.exceptionOrNull()
             val documentError = documentRollback.exceptionOrNull()
-            if (moveError != null || documentError != null) throw JavaRenameProblem(
-                "IDEA could not completely restore the Java rename: ${moveError?.message ?: documentError?.message}", error,
+            val destinationNote = if (moveError == null) "" else "\nIDEA left the destination untouched: ${plan.target}"
+            if (sourceError != null || documentError != null) throw JavaRenameProblem(
+                "IDEA could not completely restore the Java rename: ${sourceError?.message ?: documentError?.message}$destinationNote", error,
             ).apply {
                 moveError?.let(::addSuppressed)
+                sourceError?.let(::addSuppressed)
                 documentError?.let(::addSuppressed)
             }
+            if (moveError != null) throw JavaRenameProblem(
+                "IDEA restored the original Java files. ${moveError.message}$destinationNote", error,
+            ).apply { addSuppressed(moveError) }
             throw JavaRenameProblem("IDEA could not persist the reviewed Java files. The rename was rolled back.", error)
+        } finally {
+            windowsSource?.close()
+            editors.close()
         }
         return true
     }
@@ -372,32 +392,6 @@ internal class JetBrainsJavaRenameReview(
         if (rollbackErrors.isNotEmpty()) renameProblem("The rename failed and IDEA could not restore these files:\n${rollbackErrors.joinToString("\n")}")
     }
 
-    private fun captureEditorState(file: VirtualFile): RenameEditorState? {
-        val manager = FileEditorManager.getInstance(project)
-        val editor = manager.getEditors(file).filterIsInstance<TextEditor>().firstOrNull()?.editor ?: return null
-        return RenameEditorState(
-            editor.caretModel.offset, editor.selectionModel.selectionStart, editor.selectionModel.selectionEnd,
-            editor.scrollingModel.horizontalScrollOffset, editor.scrollingModel.verticalScrollOffset,
-            file in manager.selectedFiles,
-        )
-    }
-
-    private fun restoreEditorState(file: VirtualFile, state: RenameEditorState?) {
-        if (state == null) return
-        val editor = FileEditorManager.getInstance(project)
-            .openTextEditor(OpenFileDescriptor(project, file, state.offset), state.selected)
-            ?: renameProblem("IDEA could not reopen the Java editor for ${file.name}.")
-        restoreEditorPosition(editor, state)
-    }
-
-    private fun restoreEditorPosition(editor: com.intellij.openapi.editor.Editor, state: RenameEditorState) {
-        val length = editor.document.textLength
-        editor.selectionModel.setSelection(state.selectionStart.coerceAtMost(length), state.selectionEnd.coerceAtMost(length))
-        editor.caretModel.moveToOffset(state.offset.coerceAtMost(length))
-        editor.scrollingModel.scrollHorizontally(state.horizontalScroll)
-        editor.scrollingModel.scrollVertically(state.verticalScroll)
-    }
-
     private fun modificationCount() = PsiModificationTracker.getInstance(project).modificationCount
 
     private fun showConflict(message: String, complete: (Boolean, String) -> Unit) {
@@ -407,11 +401,6 @@ internal class JetBrainsJavaRenameReview(
 
     private fun Throwable.renameMessage() = if (this is JavaRenameProblem) message.orEmpty()
     else "IDEA could not prepare or apply the Java rename."
-
-    private data class RenameEditorState(
-        val offset: Int, val selectionStart: Int, val selectionEnd: Int,
-        val horizontalScroll: Int, val verticalScroll: Int, val selected: Boolean,
-    )
 
     private data class RenameBackup(val path: Path, val file: VirtualFile, val document: Document, val bytes: ByteArray, val text: String, val wasUnsaved: Boolean) {
         fun matchesDisk(path: Path, saved: ByteArray = bytes): Boolean {

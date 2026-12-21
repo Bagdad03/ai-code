@@ -8,7 +8,7 @@ A local IntelliJ IDEA plugin for running Codex in the built-in Terminal and revi
 
 ## Start a session
 
-In **Settings > Plugins**, choose **Install Plugin from Disk** and select the ZIP. Open a local project and click **AI Code** in the main toolbar or in the **Tools** menu. Each click starts a fresh Codex session in a separate Terminal tab. Use IntelliJ IDEA 2026.2 or 2026.3. The Windows x64 ZIP uses a separately installed Codex CLI. It blocks profiles requiring managed HTTPS or a managed GitLab proxy. Packages with Bundled include Codex CLI 0.172.0. On Linux and macOS, the launcher uses `/bin/sh` and requires `curl` on the terminal's `PATH`.
+For a GitHub ZIP, select **Settings > Plugins > Install Plugin from Disk**. Marketplace builds are distributed through **Settings > Plugins** once published. Open a local project and click **AI Code** in the main toolbar or in the **Tools** menu. Each click starts a fresh Codex session in a separate Terminal tab. Use IntelliJ IDEA 2026.2 or 2026.3. The Windows x64 ZIP uses a separately installed Codex CLI. It blocks profiles requiring managed HTTPS or a managed GitLab proxy. Packages with Bundled include Codex CLI 0.172.0. On Linux and macOS, the launcher uses `/bin/sh` and requires `curl` on the terminal's `PATH`.
 
 Ordinary accounts use the Codex CLI installed on IDEA's PATH. In **Settings > Tools > AI Code**, set **System Codex executable** to an absolute path to select a specific installation. On Windows, AI Code accepts `codex.exe` and `codex.cmd`. If IDEA cannot find the CLI, **How to install Codex CLI** opens the official installation instructions. After installation, reopen AI Code to choose an account.
 
@@ -71,9 +71,11 @@ Ask Codex to push the current branch to update its existing MR. Confirm the remo
 
 Start a new AI Code dialog if an older saved dialog lacks the Git tool. File approvals are kept while the terminal tab is open. Manual Git uses Git on IDEA's PATH and its configured credentials. Use the regular Git interface for signed commits, custom clean filters or Git hooks.
 
-## Update without restarting IDEA
+## Update the AI Code plugin
 
-On Windows x64, **Tools > Update AI Code from ZIP...** is a supported way to manually update AI Code between System Codex builds without restarting IDEA. Finish your requests, exit Codex and close all AI Code tabs in every project. Then choose the menu command and select the newer Windows x64 System Codex ZIP. Reopen AI Code with the same account and use `/resume` to continue a saved conversation.
+For Marketplace builds, use **Settings > Plugins** and restart IDEA when prompted.
+
+For Windows x64 GitHub builds, use **Tools > Update AI Code from ZIP...** to update in the same IDEA process. Finish your requests, exit Codex and close all AI Code tabs in every project. Then choose the menu command and select the newer GitHub Windows x64 ZIP. Reopen AI Code with the same account and use `/resume` to continue a saved conversation.
 
 IDEA loads the update from its own directory. If activation fails, AI Code attempts to restore the previous version in the same process. IDEA deletes old plugin files on the next normal start.
 
@@ -81,7 +83,7 @@ Use **Settings > Plugins > Install Plugin from Disk** when first moving from a b
 
 ### Local Codex runtime updates (Windows x64 prototype)
 
-An AI Code build with the prototype can check a local repository in the background when a new tab opens. In IDEA's custom VM options, set `-Daicode.native.update.repository=<absolute local folder>` and `-Daicode.native.update.publicKey=<base64 DER Ed25519 public key>`. Use a key controlled by the publisher of your patched AI Code runtime.
+The prototype applies to development builds with a bundled Windows runtime. It can check a local repository in the background when a new tab opens. In IDEA's custom VM options, set `-Daicode.native.update.repository=<absolute local folder>` and `-Daicode.native.update.publicKey=<base64 DER Ed25519 public key>`. Use a key controlled by the publisher of your patched AI Code runtime.
 
 The repository uses numbered generation folders containing `codex.exe` and `codex-code-mode-host.exe`. Publish a UTF-8 `current.manifest` with these five lines and its raw Ed25519 signature as `current.sig`.
 
@@ -109,9 +111,7 @@ On Linux, pass the path to your Linux IDEA installation. With Codex on `PATH`, `
 CODEX_REAL_TRANSPORT_SMOKE=1 ./gradlew -PreviewIdePath=/opt/idea test
 ```
 
-The installable archive is under `build/distributions`.
-
-Pass `-PcodexComposerPlatform=windows-x86_64` to build the Windows ZIP for System Codex. This build requires JDK 25 and uses an installed CLI at runtime.
+Pass `-PcodexComposerPlatform=windows-x86_64` to build a System Codex ZIP. GitHub artifacts are under `build/distributions` by default. Pass `-PaiCodeReleaseTarget=marketplace` to build the Windows Marketplace ZIP under `build/marketplace/distributions`. See the [release instructions](docs/releasing.md#build-and-verify-windows-zips) for the full verification procedure.
 
 To build a universal ZIP with the bundled Codex executable for Windows and Linux, run `python native/build-composer.py --output-dir <shared-output>` on both x86-64 platforms using Rust 1.99.1, then run `buildPlugin verifyPlugin` with `-PcodexComposerDir=<shared-output>`. The script applies the terminal client and managed HTTPS patches to Codex 0.172.0 and places each platform's binary and the upstream license files in the output directory. On Windows, use an x64 Visual Studio developer shell. When Bundled is selected, its executable runs both the terminal client and App Server. Development sandboxes without those binaries use the installed Codex CLI.
 
