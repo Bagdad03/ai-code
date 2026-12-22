@@ -119,12 +119,13 @@ intellijPlatform {
         }
         if (marketplaceRelease && project.version.toString() == "0.1.32") {
             changeNotes = """
-                <p>First JetBrains Marketplace release for IntelliJ IDEA 2026.2 and 2026.3 on Windows x64. Requires an installed Codex CLI.</p>
+                <p>First JetBrains Marketplace release for IntelliJ IDEA 2026.2 and 2026.3 on Windows x64.</p>
                 <ul>
                   <li>Install and update AI Code through <strong>Settings &gt; Plugins</strong>.</li>
-                  <li>Choose between two local Codex profiles. Opt in to display the selected account's email in the current tab.</li>
-                  <li>Applying or rolling back a Java class rename preserves the active tab and split editors. Rollback keeps any file independently created at the destination.</li>
-                  <li>Fixed Windows startup failures when the Codex terminal client is slow to connect.</li>
+                  <li>Opt in to check sign-in status and show available email addresses for both Codex profiles. A separate setting controls whether the selected account's email appears in the current terminal tab.</li>
+                  <li>Run <code>/review</code> in the chosen Git root. Saved conversations are scoped to the project or the explicitly selected external Git root.</li>
+                  <li>Applying or rolling back a Java class rename preserves the active editor and split panes. Rollback preserves a file independently created at the destination.</li>
+                  <li>Improved startup when the Codex terminal client is slow to connect.</li>
                 </ul>
             """.trimIndent()
         }
