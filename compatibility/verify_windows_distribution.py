@@ -8,7 +8,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 
-def verify(path: Path, *, marketplace: bool) -> None:
+def verify(path: Path, *, marketplace: bool) -> str:
     with ZipFile(path) as archive:
         entries = archive.namelist()
         for required in ("system-codex-only", "LICENSE", "NOTICE", "PRIVACY.md"):
@@ -44,6 +44,7 @@ def verify(path: Path, *, marketplace: bool) -> None:
     pattern = r"\d+\.\d+\.\d+" if marketplace else r"\d+(?:\.\d+)+-windows-x86_64"
     assert version and re.fullmatch(pattern, version), (path, version)
     print(f"Verified {path} ({version})")
+    return version
 
 
 def main() -> None:

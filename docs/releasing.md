@@ -36,6 +36,8 @@ python compatibility/verify_windows_distribution.py $githubZip $marketplaceZip
 
 The archive check covers the Windows x86-64 dependencies, `system-codex-only`, absence of bundled binaries, and the expected ZIP updater action and classes for each target. Keep [LICENSE](../LICENSE), upstream attribution in [NOTICE](../NOTICE), and [PRIVACY.md](../PRIVACY.md) alongside `lib/`.
 
+Record the SHA-256 and copy the exact candidate to `out/windows-zips/`. Run the [Windows release check](../compatibility/README.md#windows-release-check) against that file on both IDEA builds to verify installation and native `/review`.
+
 Use [Plugin Verifier](https://plugins.jetbrains.com/docs/intellij/verifying-plugin-compatibility.html) on the exact candidate ZIP against both IDEA builds. The Gradle task checks the IDEA installation selected for the build. Use the standalone verifier to check the same archive against the other IDEA version.
 
 In isolated Windows profiles for both IDEA versions, verify CLI discovery and the installation link when Codex is absent, both Codex profiles, explicit email consent, a configured `codex.cmd` path, and `/resume`. Check that managed profiles are blocked before launch. Include a delayed first TUI connection and the applicable plugin update path in the release checks.
@@ -50,6 +52,8 @@ In isolated Windows profiles for both IDEA versions, verify CLI discovery and th
 ## GitHub Releases and other ZIP builds
 
 Attach the verified GitHub Windows ZIP to the release for the matching `v<version>` tag. For Windows x64, **Tools > Update AI Code from ZIP...** activates a newer System Codex ZIP in the same IDEA process. Use **Install Plugin from Disk** to move from older Bundled packages to the first System Codex release.
+
+The Windows ZIP attached to GitHub release 0.1.36 used the Marketplace layout. To switch from 0.1.36 to the GitHub ZIP, use **Settings > Plugins > Install Plugin from Disk** and restart IDEA if prompted. Subsequent GitHub ZIP updates are available through **Tools > Update AI Code from ZIP...**.
 
 For a GitHub update check, build two increasing versions with the same plugin ID. In each supported IDEA build, finish requests and close all AI Code tabs before selecting the newer file. Confirm that the IDEA process and project stay open, both profiles can resume their sessions, and a later normal start removes the old installation. Test failed activation and rollback to the previous version.
 
