@@ -5,6 +5,7 @@ import com.openai.codex.jetbrains.terminal.CodexAccountProfile
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -110,6 +111,51 @@ class ManagedReadMcpTest {
             assertEquals(0, calls.get())
             assertEquals("false", result(send(mcp, body))["isError"].toString())
             assertEquals(1, calls.get())
+        }
+    }
+
+    @Test
+    fun `diff uses the active review target and accepts only literal paths in the selected root`() {
+        val target = GitReviewTarget(JsonObject(mapOf("type" to JsonPrimitive("baseBranch"), "branch" to JsonPrimitive("main"))))
+        val reviewLease = ReviewLease()
+        val scope = AtomicReference(LocalGitReadTurn(reviewLease, target))
+        val query = AtomicReference<GitDiffQuery>()
+        ManagedReadMcp(
+            token,
+            activeTurn = { null },
+            activeGitTurn = { key -> scope.get().takeIf { key == TurnKey("worker-thread", "review-turn") && reviewLease.isActive } },
+            readGitDiff = { selected, request, pending ->
+                assertEquals(target, selected)
+                assertTrue(pending())
+                query.set(request)
+                GitReadResult(true, "review patch")
+            },
+            readGitStatus = { GitReadResult(true, "## topic") },
+        ).use { mcp ->
+            mcp.start()
+            val diff = CALL.replace("read_git_status", "read_git_diff")
+            val review = diff.replace("tab-thread", "worker-thread").replace("active-turn", "review-turn")
+            assertEquals("true", result(send(mcp, diff))["isError"].toString())
+            val outside = review.replace("\"arguments\":{}", "\"arguments\":{\"path\":\"../other.txt\"}")
+            assertEquals("true", result(send(mcp, outside))["isError"].toString())
+            val named = review.replace("\"arguments\":{}", "\"arguments\":{\"path\":\"dir/file.txt\",\"namesOnly\":true}")
+            assertEquals("false", result(send(mcp, named))["isError"].toString())
+            assertEquals(GitDiffQuery("dir/file.txt", namesOnly = true), query.get())
+            val base = "ab".repeat(20)
+            val baseRead = named.replace("\"namesOnly\":true", "\"namesOnly\":true,\"mergeBase\":\"$base\"")
+            assertEquals("false", result(send(mcp, baseRead))["isError"].toString())
+            assertEquals(GitDiffQuery("dir/file.txt", namesOnly = true, mergeBase = base), query.get())
+            assertEquals("true", result(send(mcp, baseRead.replace(base, "HEAD")))["isError"].toString())
+            val paired = review.replace("\"arguments\":{}", "\"arguments\":{\"paths\":[\"old [file].txt\",\"new [file].txt\"]}")
+            assertEquals("false", result(send(mcp, paired))["isError"].toString())
+            assertEquals(GitDiffQuery(paths = listOf("old [file].txt", "new [file].txt")), query.get())
+            val mixed = paired.replace("\"paths\":", "\"path\":\"file.txt\",\"paths\":")
+            assertEquals("true", result(send(mcp, mixed))["isError"].toString())
+            assertEquals("true", result(send(mcp, paired.replace("new [file].txt", "../outside.txt")))["isError"].toString())
+            scope.set(LocalGitReadTurn(reviewLease, null))
+            assertEquals("true", result(send(mcp, review))["isError"].toString())
+            reviewLease.cancel()
+            assertEquals("true", result(send(mcp, named))["isError"].toString())
         }
     }
 

@@ -25,6 +25,10 @@ internal class ManagedReadMcp(
     token: String,
     private val activeTurn: (TurnKey) -> ActiveReadTurn?,
     private val readGitLab: OfficialGitLabRead? = null,
+    private val activeGitTurn: (TurnKey) -> LocalGitReadTurn? = { key ->
+        activeTurn(key)?.let { LocalGitReadTurn(it.lease, null) }
+    },
+    private val readGitDiff: ((GitReviewTarget, GitDiffQuery, () -> Boolean) -> GitReadResult)? = null,
     private val readGitStatus: (() -> Boolean) -> GitReadResult,
 ) : AutoCloseable {
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 8)
@@ -99,7 +103,7 @@ internal class ManagedReadMcp(
         }
         val params = request.objectAt("params")
         val response = when (method) {
-            "initialize" -> rpcResult(id, initialize(params?.stringAt("protocolVersion")))
+            "initialize" -> rpcResult(id, initialize(params?.stringAt("protocolVersion"), readGitDiff != null))
             "ping" -> rpcResult(id, JsonObject(emptyMap()))
             "tools/list" -> rpcResult(id, tools)
             "tools/call" -> rpcResult(id, callTool(params))
@@ -111,8 +115,11 @@ internal class ManagedReadMcp(
     private fun callTool(params: JsonObject?): JsonObject {
         val name = params?.stringAt("name")
         val gitLab = name == GITLAB_TOOL_NAME && readGitLab != null
-        if (name != STATUS_TOOL_NAME && !gitLab) return toolResult(false, "Unknown local read tool.")
+        val diff = name == DIFF_TOOL_NAME && readGitDiff != null
+        if (name != STATUS_TOOL_NAME && !gitLab && !diff) return toolResult(false, "Unknown local read tool.")
         val args = params["arguments"]
+        val query = if (diff) GitDiffQuery.from(args) ?: return toolResult(false,
+            "Use path or paths for literal paths, namesOnly for a file list, and mergeBase for the full SHA from a base branch review prompt.") else null
         val url: String?
         if (gitLab) {
             val objectArgs = args as? JsonObject
@@ -121,8 +128,8 @@ internal class ManagedReadMcp(
                 objectArgs?.any { (key, _) -> key != "mrUrl" || url == null } == true
             ) return toolResult(false, "Provide only the optional GitLab merge request URL.")
         } else {
-            if (args != null && args != JsonObject(emptyMap())) {
-                return toolResult(false, "The Git status tool takes no arguments.")
+            if (!diff && args != null && args != JsonObject(emptyMap())) {
+                return toolResult(false, "The Git tool takes no arguments.")
             }
             url = null
         }
@@ -135,13 +142,28 @@ internal class ManagedReadMcp(
             return toolResult(false, "System Codex did not supply the thread and turn IDs for this Git read.")
         }
         val key = TurnKey(threadId, turnId)
-        val turn = activeTurn(key)
+        val gitLabTurn = if (gitLab) activeTurn(key) else null
+        val gitTurn = if (gitLab) null else activeGitTurn(key)
+        val lease = gitLabTurn?.lease ?: gitTurn?.lease
             ?: return toolResult(false, "Git reading requires a matching active AI Code turn.")
-        val pending = { !closed.get() && turn.lease.isActive && activeTurn(key)?.lease === turn.lease }
+        val pending = {
+            !closed.get() && lease.isActive &&
+                (if (gitLab) activeTurn(key)?.lease else activeGitTurn(key)?.lease) === lease
+        }
         if (!pending()) return toolResult(false, "The Git read was cancelled.")
-        val result = if (gitLab) {
-            checkNotNull(readGitLab).read(url, turn.mode, { save -> turn.commit { !closed.get() && save() } }, pending)
-        } else readGitStatus(pending)
+        val result = when {
+            gitLabTurn != null ->
+                checkNotNull(readGitLab).read(url, gitLabTurn.mode, { save -> gitLabTurn.commit { !closed.get() && save() } }, pending)
+            query != null -> {
+                val target = gitTurn?.reviewTarget ?: return toolResult(false, "Git diff is available during an active /review.")
+                checkNotNull(readGitDiff)(target, query, pending)
+            }
+            else -> readGitStatus(pending).let { status ->
+                if (status.success && gitTurn?.reviewTarget?.request?.stringAt("type") in GIT_DIFF_TARGETS) {
+                    status.copy(detail = "${status.detail}\n\n$REVIEW_GIT_INSTRUCTIONS")
+                } else status
+            }
+        }
         return if (pending()) toolResult(result.success, result.detail)
         else toolResult(false, "The Git read was cancelled.")
     }
@@ -156,6 +178,11 @@ internal class ManagedReadMcp(
     private val tools = buildJsonObject {
         putJsonArray("tools") {
             add(tool(STATUS_TOOL_NAME, "Read the current branch and working tree status of this IDEA tab's Git repository."))
+            if (readGitDiff != null) {
+                add(tool(DIFF_TOOL_NAME, "Read the patch for the active /review target from the Git root selected for this IDEA tab. " +
+                    "For a base branch review, pass the full merge base SHA from the review prompt on every call. " +
+                    "For current changes, returns staged and unstaged diffs and untracked files. Use namesOnly for large patches, then read one path or rename pair at a time."))
+            }
             if (readGitLab != null) {
                 add(tool(GITLAB_TOOL_NAME, "Read GitLab merge requests. IDEA asks for access the first time you use a host. " +
                     "Omit mrUrl to list open merge requests for the current branch, or provide a GitLab HTTPS merge request URL " +
@@ -167,7 +194,13 @@ internal class ManagedReadMcp(
     private companion object {
         const val MAX_REQUEST_BYTES = 16 * 1024
         const val STATUS_TOOL_NAME = "read_git_status"
+        const val DIFF_TOOL_NAME = "read_git_diff"
         const val GITLAB_TOOL_NAME = "read_gitlab"
+        val GIT_DIFF_TARGETS = setOf("uncommittedChanges", "baseBranch", "commit")
+        const val REVIEW_GIT_INSTRUCTIONS = "Use read_git_diff in aicode_read for the selected review target. " +
+            "In a base branch review pass mergeBase exactly as given in the review prompt on every call. If it differs, report the mismatch and ask to restart /review. " +
+            "For a large patch, call it with namesOnly=true, then read the changed paths individually. Pass both paths of a rename in paths. " +
+            "If you cannot read the patch, report the reason and leave the review unverified."
         val VERSIONS = setOf("2025-03-26", "2025-06-18", "2025-11-25")
 
         fun tool(name: String, description: String): JsonObject = buildJsonObject {
@@ -181,6 +214,28 @@ internal class ManagedReadMcp(
                         put("type", "string")
                         put("description", "HTTPS URL of a GitLab merge request.")
                     }
+                    if (name == DIFF_TOOL_NAME) {
+                        putJsonObject("namesOnly") {
+                            put("type", "boolean")
+                            put("description", "List changed paths without patch text for the selected target.")
+                        }
+                        putJsonObject("mergeBase") {
+                            put("type", "string")
+                            put("pattern", GitDiffQuery.OBJECT_ID_PATTERN)
+                            put("description", "Required for base branch reviews. Copy the full merge base SHA from the Codex review prompt, including for namesOnly and per-file reads.")
+                        }
+                        putJsonObject("path") {
+                            put("type", "string")
+                            put("description", "Read a literal path relative to the selected Git root, using forward slashes.")
+                        }
+                        putJsonObject("paths") {
+                            put("type", "array")
+                            put("minItems", 2)
+                            put("maxItems", 2)
+                            put("description", "Previous and current repository-relative paths for a rename. Use instead of path.")
+                            putJsonObject("items") { put("type", "string") }
+                        }
+                    }
                 }
                 put("additionalProperties", false)
             }
@@ -190,13 +245,14 @@ internal class ManagedReadMcp(
             }
         }
 
-        fun initialize(requestedVersion: String?): JsonObject = buildJsonObject {
+        fun initialize(requestedVersion: String?, hasReviewDiff: Boolean): JsonObject = buildJsonObject {
             put("protocolVersion", requestedVersion?.takeIf { it in VERSIONS } ?: VERSIONS.last())
             putJsonObject("capabilities") { putJsonObject("tools") {} }
             putJsonObject("serverInfo") {
                 put("name", "AI Code")
                 put("version", "1")
             }
+            if (hasReviewDiff) put("instructions", "For native /review, read_git_status lists working tree changes and untracked files. $REVIEW_GIT_INSTRUCTIONS")
         }
 
         fun toolResult(success: Boolean, detail: String): JsonObject = buildJsonObject {

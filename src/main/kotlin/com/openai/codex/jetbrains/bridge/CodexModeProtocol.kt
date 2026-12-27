@@ -19,6 +19,8 @@ internal const val MODE_STEER_PREFIX = "ai-code-mode-steer:"
 
 internal data class TurnKey(val threadId: String, val turnId: String)
 
+internal data class LocalGitReadTurn(val lease: ReviewLease, val reviewTarget: GitReviewTarget?)
+
 internal class ActiveReadTurn(
     val mode: CodexMode,
     val lease: ReviewLease,
@@ -328,6 +330,15 @@ internal class CodexModeProtocol(
     fun activeReadTurn(key: TurnKey): ActiveReadTurn? {
         val turn = readableTurn(key) ?: return null
         return ActiveReadTurn(turn.mode ?: return null, turn.lease) { save -> commitRead(turn, key, save) }
+    }
+
+    @Synchronized
+    fun localGitReadTurn(key: TurnKey): LocalGitReadTurn? {
+        val turn = activeTurn?.takeIf { it.lease.isActive && it.interruptId == null && it.turnId != null } ?: return null
+        val worker = turn.nativeReview && turn.reviewWorkerTurnId == key.turnId && !turn.reviewWorkerCompleted
+        if (!worker && !turn.matches(key.threadId, key.turnId)) return null
+        if (turn.mode == null && !turn.nativeReview) return null
+        return LocalGitReadTurn(turn.lease, turn.reviewTarget)
     }
 
     private fun readableTurn(key: TurnKey) = activeTurn?.takeIf {
@@ -792,7 +803,7 @@ internal class CodexModeProtocol(
         // baseline before forwarding it. A mode-less turn blocks IDE write and approval callbacks.
         val turn = TurnBinding(
             current.id, null, current.model, current.effort ?: JsonNull, controller.snapshot().promptRevision,
-            nativeReview = true,
+            reviewTarget = GitReviewTarget(target),
         )
         activeTurn = turn
         val reviewParams = buildJsonObject {
@@ -912,8 +923,13 @@ internal class CodexModeProtocol(
         if (TurnKey(threadId, turnId) in finishedTurns) return PASS_SERVER
         val active = activeTurn
         // App Server can relay its review worker's turn/started under the parent thread ID.
-        // Only the review/start response can bind the parent review turn.
-        if (active?.nativeReview == true) return PASS_SERVER
+        // The worker has a different MCP thread ID; its server-announced turn ID only grants local Git reads.
+        if (active?.nativeReview == true) {
+            if (active.turnId != null && active.turnId != turnId && active.reviewWorkerTurnId == null) {
+                active.reviewWorkerTurnId = turnId
+            }
+            return PASS_SERVER
+        }
         if (active == null || (active.turnId != null && active.turnId != turnId)) return ServerModeMessage(stopRelay = true)
         acceptTurn(active, turnId)
         return PASS_SERVER
@@ -922,6 +938,7 @@ internal class CodexModeProtocol(
     private fun onTurnCompleted(threadId: String, turnId: String): ServerModeMessage {
         if (TurnKey(threadId, turnId) in finishedTurns) return PASS_SERVER
         val active = activeTurn ?: return PASS_SERVER
+        if (active.threadId == threadId && active.reviewWorkerTurnId == turnId) active.reviewWorkerCompleted = true
         if (active.threadId != threadId || (active.turnId != null && active.turnId != turnId)) return PASS_SERVER
         if (active.nativeReview && active.turnId == null) {
             active.completedBeforeResponse = turnId
@@ -1064,9 +1081,12 @@ internal class CodexModeProtocol(
         val model: String,
         val effort: JsonElement,
         val promptRevision: Long,
-        val nativeReview: Boolean = false,
+        val reviewTarget: GitReviewTarget? = null,
     ) {
+        val nativeReview get() = reviewTarget != null
         var turnId: String? = null
+        var reviewWorkerTurnId: String? = null
+        var reviewWorkerCompleted = false
         var lastSteerChoice: QueuedCodexMode? = null
         var lastSteeredMode: CodexMode? = mode
         var completedBeforeResponse: String? = null

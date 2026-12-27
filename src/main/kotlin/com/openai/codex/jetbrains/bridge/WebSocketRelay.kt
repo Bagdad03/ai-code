@@ -75,7 +75,7 @@ internal class WebSocketRelay(
     composerEnabled: Boolean = false,
     private val gitReviews: ManualGitCoordinator? = null,
     private val privateReads: PrivateReadCallbacks? = null,
-    gitStatusRead: ((() -> Boolean) -> GitReadResult)? = null,
+    gitRead: GitStatusRead? = null,
     gitStatusMcpToken: String? = null,
     gitLabRead: OfficialGitLabRead? = null,
     fileChangePresenter: FileChangeReviewPresenter? = null,
@@ -115,7 +115,11 @@ internal class WebSocketRelay(
     }
     private val gitStatusMcp = gitStatusMcpToken?.let { token ->
         try {
-            ManagedReadMcp(token, modeProtocol::activeReadTurn, gitLabRead, requireNotNull(gitStatusRead))
+            val reader = requireNotNull(gitRead)
+            ManagedReadMcp(
+                token, modeProtocol::activeReadTurn, gitLabRead,
+                modeProtocol::localGitReadTurn, reader::diff, reader::status,
+            )
         } catch (error: Exception) {
             modeProtocol.close()
             server.close()

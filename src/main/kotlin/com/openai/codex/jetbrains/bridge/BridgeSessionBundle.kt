@@ -164,7 +164,7 @@ internal class BridgeSessionBundle private constructor(
                     openDiffs = openDiffs,
                     gitReviews = gitReviews,
                     privateReads = bundledReadCallbacks(project, root, tabName, composer),
-                    gitStatusRead = mcpToken?.let { GitStatusRead(root)::status },
+                    gitRead = mcpToken?.let { GitStatusRead(root) },
                     gitStatusMcpToken = mcpToken,
                     gitLabRead = mcpToken?.let { OfficialGitLabRead.create(project, root, tabName, profile) },
                     fileChangePresenter = if (useSystemAppServer) {
