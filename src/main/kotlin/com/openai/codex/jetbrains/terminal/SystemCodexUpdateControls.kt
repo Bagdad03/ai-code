@@ -13,6 +13,7 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import com.openai.codex.jetbrains.bridge.TurnKey
 import java.io.IOException
 import java.nio.file.Path
+import java.util.UUID
 import javax.swing.JButton
 import javax.swing.SwingUtilities
 import javax.swing.Timer
@@ -21,20 +22,26 @@ internal data class CodexUpdateExitState(
     val thread: String,
     val promptRevision: Long,
     val inputRevision: Long,
+    val turnRevision: Long,
     val idle: Boolean,
     val turn: TurnKey?,
 ) {
     fun sameDraft(other: CodexUpdateExitState): Boolean =
-        thread == other.thread && promptRevision == other.promptRevision && inputRevision == other.inputRevision
+        thread == other.thread && promptRevision == other.promptRevision &&
+            inputRevision == other.inputRevision && turnRevision == other.turnRevision
 }
+
+internal data class CodexUpdateSnapshot(val state: CodexUpdateExitState, val composerEmpty: Boolean?)
 
 internal class CodexUpdateSession(
     val name: String,
     val running: () -> Boolean,
-    val exitState: () -> CodexUpdateExitState?,
+    val snapshot: () -> CodexUpdateSnapshot?,
     val interrupt: (TurnKey, Long) -> Unit,
-    val exit: () -> Boolean,
-)
+    val exit: (CodexUpdateExitState) -> Boolean,
+) {
+    val id: UUID = UUID.randomUUID()
+}
 
 /** Owns confirmed npm updates for the lifetime of IDEA, including when every originating tab closes. */
 @Service(Service.Level.APP)
@@ -42,6 +49,9 @@ internal class SystemCodexUpdateControls : Disposable {
     private val watches = mutableMapOf<Path, Watch>()
     private val checks = Timer(15 * 60 * 1000) { watches.values.toList().forEach(::refresh) }
     private val waiting = Timer(2_000) { poll() }
+    private val exchange by lazy { CodexUpdateExchange.forCurrentUser() }
+    private val applied = mutableMapOf<Pair<UUID, UUID>, ExitProgress>()
+    private var confirming = false
     private var pending: Pending? = null
     private var installing = false
     private var updateGeneration = 0L
@@ -56,21 +66,31 @@ internal class SystemCodexUpdateControls : Disposable {
             }
         }
         watch.sessions[button] = session
-        render(watch)
-        if (watch.sessions.size == 1) refresh(watch)
-        if (!checks.isRunning) checks.start()
         Disposer.register(lifetime) {
             onEdt {
                 watch.sessions.remove(button)
                 retireIfUnused(watch)
                 if (watches.values.none { it.sessions.isNotEmpty() }) checks.stop()
+                poll()
             }
         }
+        when (exchange.registerLaunch(executable) { localPeer() }) {
+            true -> Unit
+            false -> error("System Codex is updating. Open a tab when the installation finishes.")
+            null -> error("Could not check the other IDEA windows. Try opening the System Codex tab again.")
+        }
+        render(watch)
+        if (watch.sessions.size == 1) refresh(watch)
+        if (!checks.isRunning) checks.start()
+        if (!waiting.isRunning) waiting.start()
         return button
     }
 
     fun isInstalling(executable: Path): Boolean =
-        installing && pending?.offer?.let { executable.uses(it.prefix) } == true
+        installing && pending?.offer?.let { executable.uses(it.prefix) } == true ||
+            runCatching { exchange.transact { peers().any { it.consent?.let { plan ->
+                plan.installing && executable.uses(plan.prefix)
+            } == true } } }.getOrNull() == true
 
     private fun refresh(watch: Watch) {
         if (disposed || pending != null || watch.checking || watch.sessions.isEmpty()) return
@@ -94,58 +114,83 @@ internal class SystemCodexUpdateControls : Disposable {
 
     private fun confirm(project: Project, watch: Watch) {
         val offer = watch.offer ?: return
-        if (pending != null || project.isDisposed) return
-        val sessions = watches.values.filter { it.uses(offer) }.flatMap { it.sessions.values }
-            .filter { it.running() }
-            .associateWith { it.exitState() }
+        if (pending != null || confirming || project.isDisposed) return
+        val peers = runCatching { exchange.transact { peers() } }.getOrNull()
+        if (peers == null) {
+            coordinationUnavailable()
+            return
+        }
+        val prefix = offer.prefix.canonicalUpdatePath()
+        if (peers.any { it.consent?.prefix == prefix }) {
+            notification("Another IDEA is already updating this System Codex installation.", NotificationType.INFORMATION).notify(null)
+            return
+        }
+        val sessions = (localPeer().tabs + peers.flatMap { it.tabs }).filter { it.executable.uses(offer.prefix) }
+        val candidates = sessions.mapNotNull { tab -> tab.state?.let { tab.id to it } }.toMap()
+        val hasActiveRequests = candidates.values.any { it.turn != null }
         val description = buildString {
             appendLine("Update System Codex from ${offer.installed} to ${offer.version} through npm?")
             appendLine("Installation starts after all processes using this npm installation exit.")
             if (sessions.isNotEmpty()) {
                 appendLine()
-                appendLine("Sessions in this IDEA:")
-                for ((session, state) in sessions) {
+                appendLine("AI Code tabs using this installation:")
+                for (session in sessions) {
+                    val state = session.state
                     val status = when {
-                        state == null -> "draft present or impossible to verify; exit manually"
+                        state == null -> "draft present or state unavailable; stays open"
                         state.idle -> "ready to exit"
-                        else -> "request in progress"
+                        else -> "active request; stops only if you choose Stop requests"
                     }
                     appendLine("• ${session.name} — $status")
                 }
             }
         }
-        val candidates = sessions.filterValues { it != null }
-        val canClose = candidates.isNotEmpty()
-        val answer = if (canClose) {
-            Messages.showYesNoCancelDialog(
-                project, description, "Update System Codex", "Wait and update", "Exit IDEA sessions", "Cancel",
-                Messages.getWarningIcon(),
-            )
-        } else {
-            Messages.showOkCancelDialog(
-                project, description, "Update System Codex", "Wait and update", "Cancel", Messages.getWarningIcon(),
-            )
+        val options = when {
+            hasActiveRequests -> arrayOf("Wait for replies and close tabs", "Stop requests and close tabs", "Cancel")
+            candidates.isNotEmpty() -> arrayOf("Close tabs and update", "Cancel")
+            else -> arrayOf("Wait and update", "Cancel")
         }
-        val close = canClose && answer == Messages.NO
-        if (answer != Messages.YES && !close) return
-        val active = if (close) candidates.filterValues { it?.turn != null }.keys else emptySet()
-        val interrupt = active.isNotEmpty() && Messages.showYesNoDialog(
-            project, active.joinToString("\n", "Stop the active requests in these sessions?\n\n") { it.name },
-            "Stop Codex Requests", "Stop requests", "Wait for replies", Messages.getWarningIcon(),
-        ) == Messages.YES
+        confirming = true
+        val answer = try {
+            Messages.showDialog(project, description, "Update System Codex", options, options.lastIndex, Messages.getWarningIcon())
+        } finally {
+            confirming = false
+        }
+        if (answer != 0 && !(hasActiveRequests && answer == 1)) return
         if (pending != null || watch.offer != offer || project.isDisposed) return
-        val exits = if (close) candidates.mapValues { (session, state) ->
-            ExitRequest(checkNotNull(state), interrupt && session in active)
-        }.toMutableMap() else mutableMapOf()
-        val update = Pending(watch, offer, exits)
-        pending = update
+        val update = Pending(watch, offer, CodexUpdateConsent(UUID.randomUUID(), prefix, candidates, answer == 1, false))
+        val started = runCatching {
+            exchange.transact {
+                if (peers().any { it.consent?.prefix == prefix }) return@transact false
+                publish(localPeer(consent = update.consent))
+                pending = update
+                true
+            }
+        }.getOrNull()
+        if (started != true) {
+            if (started == null) coordinationUnavailable() else {
+                notification("Another IDEA is already updating this System Codex installation.", NotificationType.INFORMATION).notify(null)
+            }
+            return
+        }
         updateGeneration++
         val notice = notification(
             "Waiting to update Codex to ${offer.version}. Exit other sessions using this npm installation.",
             NotificationType.INFORMATION,
         ).addAction(NotificationAction.createSimple("Show Codex processes") {
             val processes = update.holders.joinToString().ifEmpty { "None found yet" }
-            Messages.showInfoMessage("Codex processes using this npm installation (PID): $processes", "System Codex Update")
+            val tabs = update.openTabs.joinToString("\n") { tab ->
+                "${tab.name} — " + when {
+                    tab.state == null -> "draft present or state unavailable"
+                    tab.id !in update.consent.approved -> "opened after confirmation or left open"
+                    else -> "waiting for this tab to exit"
+                }
+            }
+            Messages.showInfoMessage(
+                "Codex processes using this npm installation (PID): $processes" +
+                    if (tabs.isEmpty()) "" else "\n\nOpen AI Code tabs:\n$tabs",
+                "System Codex Update",
+            )
         }).addAction(NotificationAction.createSimple("Cancel Codex update") { onEdt { cancel(update) } })
         update.notice = notice
         notice.notify(null)
@@ -155,23 +200,37 @@ internal class SystemCodexUpdateControls : Disposable {
     }
 
     private fun poll() {
-        val update = pending ?: return
-        if (disposed || installing || update.checking) return
-        val registered = watches.values.flatMap { it.sessions.values }.toSet()
-        update.exits.entries.removeIf { (session, request) ->
-            if (session !in registered || !session.running()) return@removeIf true
-            val state = session.exitState()
-            if (state == null || !request.state.sameDraft(state)) return@removeIf true
-            if (state.idle) {
-                if (session.exit()) return@removeIf true
-            } else if (state.turn != null && state.turn != request.state.turn) {
-                return@removeIf true
-            } else if (request.interrupt && !request.interruptSent && state.turn != null) {
-                session.interrupt(state.turn, state.promptRevision)
-                request.interruptSent = true
+        if (disposed) return
+        val update = pending
+        val coordinated = runCatching {
+            exchange.transact {
+                val peers = peers()
+                val local = localPeer()
+                publish(local)
+                val consents = peers.mapNotNull { it.consent } + listOfNotNull(local.consent)
+                val activeIds = consents.mapTo(mutableSetOf()) { it.id }
+                applied.keys.retainAll { it.first in activeIds }
+                consents.filterNot { it.installing }.forEach(::applyConsent)
+                if (update != null) update.openTabs = (local.tabs + peers.flatMap { it.tabs })
+                    .filter { it.executable.uses(update.offer.prefix) }
+                true
             }
-            false
+        }.getOrElse { error ->
+            if (update != null && !installing) {
+                fail(update, IOException("Could not coordinate System Codex across IDEA windows.", error))
+            }
+            return
         }
+        if (coordinated != true) return
+        if (update?.cancelRequested == true) {
+            finish(update)
+            return
+        }
+        if (update == null) {
+            if (watches.values.none { it.sessions.isNotEmpty() }) waiting.stop()
+            return
+        }
+        if (installing || update.checking) return
         val offer = update.offer
         update.checking = true
         AppExecutorUtil.getAppExecutorService().execute {
@@ -183,15 +242,49 @@ internal class SystemCodexUpdateControls : Disposable {
                     onSuccess = { pids ->
                         update.holders = pids
                         watches.values.forEach(::render)
-                        val localSessionRunning = watches.values.any { watch ->
-                            watch.uses(offer) && watch.sessions.values.any { it.running() }
-                        }
-                        if (pids.isEmpty() && !localSessionRunning) install(update, offer)
+                        if (pids.isEmpty() && !update.cancelRequested) beginInstall(update, offer)
                     },
                     onFailure = { fail(update, IOException("Could not check for Codex sessions using this installation.", it)) },
                 )
             }
         }
+    }
+
+    private fun localPeer(consent: CodexUpdateConsent? = pending?.takeUnless { it.cancelRequested }?.consent) =
+        CodexUpdatePeer(watches.values.flatMap { watch ->
+            watch.sessions.values.filter { it.running() }.map { session ->
+                val state = session.snapshot()?.takeIf { it.composerEmpty == true }?.state
+                    ?.takeIf { it.idle || it.turn != null }
+                CodexUpdateTab(session.id, session.name, watch.executable, state)
+            }
+        }, consent)
+
+    private fun applyConsent(consent: CodexUpdateConsent) {
+        watches.values.filter { it.executable.uses(consent.prefix) }.flatMap { it.sessions.values }.forEach { session ->
+            val expected = consent.approved[session.id] ?: return@forEach
+            if (!session.running()) return@forEach
+            val progress = applied.getOrPut(consent.id to session.id) { ExitProgress() }
+            progress.advance(consent.interrupt, expected, session)
+        }
+    }
+
+    private fun beginInstall(update: Pending, offer: NpmCodexUpdate.Offer) {
+        val ready = runCatching {
+            exchange.transact {
+                val local = localPeer()
+                val peers = peers()
+                if (peers.any { it.consent?.prefix == update.consent.prefix } ||
+                    (local.tabs + peers.flatMap { it.tabs }).any { it.executable.uses(offer.prefix) }
+                ) {
+                    return@transact false
+                }
+                val installingConsent = update.consent.copy(installing = true)
+                publish(local.copy(consent = installingConsent))
+                update.consent = installingConsent
+                true
+            }
+        }.getOrNull()
+        if (ready == true) install(update, offer)
     }
 
     private fun install(update: Pending, offer: NpmCodexUpdate.Offer) {
@@ -216,6 +309,7 @@ internal class SystemCodexUpdateControls : Disposable {
                         val fileAccessError = error is NpmCodexUpdate.InstallFileAccessError ||
                             error.cause is NpmCodexUpdate.InstallFileAccessError
                         if (error is NpmCodexUpdate.InstallationInUse || fileAccessError && update.accessRetries++ < 2) {
+                            update.consent = update.consent.copy(installing = false)
                             watches.values.forEach(::render)
                         } else {
                             fail(update, error)
@@ -236,18 +330,19 @@ internal class SystemCodexUpdateControls : Disposable {
     private fun cancel(update: Pending) {
         if (pending !== update || installing) return
         update.origin.offer = update.offer
-        finish(update)
+        update.cancelRequested = true
+        poll()
     }
 
     private fun finish(update: Pending) {
         pending = null
-        waiting.stop()
         update.notice?.expire()
         retireIfUnused(update.origin)
         watches.values.toList().forEach {
             render(it)
             refresh(it)
         }
+        runCatching { exchange.transact { publish(localPeer()) } }
     }
 
     private fun render(watch: Watch) {
@@ -275,6 +370,9 @@ internal class SystemCodexUpdateControls : Disposable {
         NotificationGroupManager.getInstance().getNotificationGroup("AI Code")
             .createNotification("System Codex Update", message, type)
 
+    private fun coordinationUnavailable() =
+        notification("Could not check the other IDEA windows. Try updating System Codex again.", NotificationType.WARNING).notify(null)
+
     private fun onEdt(action: () -> Unit) {
         val guarded = Runnable { if (!disposed) action() }
         if (SwingUtilities.isEventDispatchThread()) guarded.run() else SwingUtilities.invokeLater(guarded)
@@ -285,6 +383,7 @@ internal class SystemCodexUpdateControls : Disposable {
         checks.stop()
         waiting.stop()
         pending?.notice?.expire()
+        runCatching { exchange.transact { publish(CodexUpdatePeer(emptyList(), null)) } }
     }
 
     private class Watch(val executable: Path) {
@@ -298,18 +397,43 @@ internal class SystemCodexUpdateControls : Disposable {
     private class Pending(
         val origin: Watch,
         var offer: NpmCodexUpdate.Offer,
-        val exits: MutableMap<CodexUpdateSession, ExitRequest>,
+        var consent: CodexUpdateConsent,
     ) {
         var checking = false
         var holders: List<Long> = emptyList()
+        var openTabs: List<CodexUpdateTab> = emptyList()
+        var cancelRequested = false
         var accessRetries = 0
         var notice: Notification? = null
     }
 
-    private class ExitRequest(val state: CodexUpdateExitState, val interrupt: Boolean) {
-        var interruptSent = false
+}
+
+internal class ExitProgress {
+    private var interruptSent = false
+    private var finished = false
+
+    fun advance(interrupt: Boolean, expected: CodexUpdateExitState, session: CodexUpdateSession) {
+        if (finished) return
+        val snapshot = session.snapshot() ?: return
+        val state = snapshot.state
+        if (snapshot.composerEmpty == false || !expected.sameDraft(state) || state.turn != null && state.turn != expected.turn) {
+            finished = true
+        } else if (snapshot.composerEmpty == true) {
+            if (state.idle && state.turn == null) {
+                finished = session.exit(state)
+            } else if (interrupt && !interruptSent && state.turn != null) {
+                session.interrupt(state.turn, state.promptRevision)
+                interruptSent = true
+            }
+        }
     }
 }
 
-private fun Path.uses(prefix: Path): Boolean = this == prefix.resolve("codex.cmd") || this in npmCodexImages(prefix)
+private fun Path.canonicalUpdatePath(): Path = runCatching { toRealPath() }.getOrElse { normalize() }
+
+internal fun Path.uses(prefix: Path): Boolean {
+    val executable = canonicalUpdatePath()
+    return (npmCodexImages(prefix) + listOf(prefix.resolve("codex.cmd"))).any { executable == it.canonicalUpdatePath() }
+}
 

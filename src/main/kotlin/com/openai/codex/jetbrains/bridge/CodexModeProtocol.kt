@@ -15,8 +15,15 @@ import java.nio.file.Path
 import java.util.UUID
 
 internal const val IDEA_INTERRUPT_PREFIX = "ai-code-idea-interrupt:"
+internal const val MODE_STEER_PREFIX = "ai-code-mode-steer:"
 
 internal data class TurnKey(val threadId: String, val turnId: String)
+
+internal class ActiveReadTurn(
+    val mode: CodexMode,
+    val lease: ReviewLease,
+    val commit: (() -> Boolean) -> Boolean,
+)
 
 internal class ReviewLease {
     @Volatile
@@ -80,6 +87,7 @@ internal class CodexModeProtocol(
     private var closed = false
     private var thread: ThreadBinding? = null
     private var activeTurn: TurnBinding? = null
+    private var pendingModeSteer: ModeSteer? = null
     private var planImplementation: PlanImplementation? = null
     private var resumeVerification: ResumeVerification? = null
 
@@ -264,15 +272,71 @@ internal class CodexModeProtocol(
         return mode to (registerReview(id) ?: return null)
     }
 
-    fun activeReadLease(key: TurnKey): ReviewLease? = activeReadTurn(key)?.second
+    fun activeReadLease(key: TurnKey): ReviewLease? = activeReadTurn(key)?.lease
 
     @Synchronized
-    fun activeReadTurn(key: TurnKey): Pair<CodexMode, ReviewLease>? {
-        val turn = activeTurn?.takeIf {
-            it.matches(key.threadId, key.turnId) && it.lease.isActive && it.interruptId == null
-        } ?: return null
-        return (turn.mode ?: return null) to turn.lease
+    fun prepareModeSteer(choice: QueuedCodexMode): JsonObject? {
+        if (closed || controller.queuedMode() !== choice || choice.steerDelayNanos() > 0) return null
+        val turn = activeTurn?.takeIf { it.lease.isActive && it.interruptId == null && !it.nativeReview } ?: return null
+        val turnId = turn.turnId ?: return null
+        val activeMode = turn.mode ?: return null
+        if (turn.lastSteerChoice === choice ||
+            (choice.mode == turn.lastSteeredMode && pendingModeSteer?.turn !== turn)
+        ) return null
+        val instruction = when (choice.mode) {
+            CodexMode.PLAN -> "For the rest of this request, work on the plan only. Do not start edits or " +
+                "commands that write. If edits have already been made, report them and leave them for review."
+            CodexMode.MANUAL -> "For the rest of this request, stop making direct edits and keep shell commands read-only. " +
+                if (activeMode == CodexMode.MANUAL) {
+                    "Propose any edits through openDiff and wait for review."
+                } else {
+                    "Describe the proposed changes so they can be reviewed using openDiff on the next request."
+                }
+            CodexMode.WORKSPACE, CodexMode.AUTO -> return null
+        }
+        val id = JsonPrimitive(MODE_STEER_PREFIX + UUID.randomUUID())
+        pendingModeSteer = ModeSteer(id, turn, choice)
+        turn.lastSteerChoice = choice
+        return buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("method", "turn/steer")
+            put("params", buildJsonObject {
+                put("threadId", turn.threadId)
+                put("expectedTurnId", turnId)
+                put("input", JsonArray(listOf(buildJsonObject {
+                    put("type", "text")
+                    put("text", instruction)
+                    put("text_elements", JsonArray(emptyList()))
+                })))
+            })
+        }
     }
+
+    @Synchronized
+    fun modeSteerResponded(id: JsonPrimitive, accepted: Boolean) {
+        val steer = pendingModeSteer?.takeIf { it.id == id } ?: return
+        pendingModeSteer = null
+        if (accepted) {
+            steer.turn.lastSteeredMode = steer.choice.mode
+        } else {
+            controller.rejectModeGuidance(owner, steer.choice)
+        }
+    }
+
+    @Synchronized
+    fun activeReadTurn(key: TurnKey): ActiveReadTurn? {
+        val turn = readableTurn(key) ?: return null
+        return ActiveReadTurn(turn.mode ?: return null, turn.lease) { save -> commitRead(turn, key, save) }
+    }
+
+    private fun readableTurn(key: TurnKey) = activeTurn?.takeIf {
+        it.matches(key.threadId, key.turnId) && it.lease.isActive && it.interruptId == null
+    }
+
+    @Synchronized
+    private fun commitRead(turn: TurnBinding, key: TurnKey, save: () -> Boolean): Boolean =
+        readableTurn(key) === turn && turn.lease.commitIfActive(save)
 
     private fun registerReview(id: JsonPrimitive): ReviewLease? {
         if (id in reviews) return null
@@ -320,6 +384,7 @@ internal class CodexModeProtocol(
         planImplementation = null
         resumeVerification = null
         pending.clear()
+        pendingModeSteer = null
         finishedTurns.clear()
         initialized = false
         thread = null
@@ -336,6 +401,7 @@ internal class CodexModeProtocol(
         planImplementation = null
         resumeVerification = null
         pending.clear()
+        pendingModeSteer = null
         finishedTurns.clear()
         controller.disconnect(owner)
     }
@@ -990,6 +1056,8 @@ internal class CodexModeProtocol(
         val developerInstructions: String?,
     )
 
+    private data class ModeSteer(val id: JsonPrimitive, val turn: TurnBinding, val choice: QueuedCodexMode)
+
     private class TurnBinding(
         val threadId: String,
         val mode: CodexMode?,
@@ -999,6 +1067,8 @@ internal class CodexModeProtocol(
         val nativeReview: Boolean = false,
     ) {
         var turnId: String? = null
+        var lastSteerChoice: QueuedCodexMode? = null
+        var lastSteeredMode: CodexMode? = mode
         var completedBeforeResponse: String? = null
         var interruptId: JsonPrimitive? = null
         var stopFailed = false

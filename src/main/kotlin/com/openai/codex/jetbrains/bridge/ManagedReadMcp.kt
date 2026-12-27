@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** A stateless Streamable HTTP MCP endpoint for a single AI Code tab. */
 internal class ManagedReadMcp(
     token: String,
-    private val activeTurn: (TurnKey) -> Pair<CodexMode, ReviewLease>?,
+    private val activeTurn: (TurnKey) -> ActiveReadTurn?,
     private val readGitLab: OfficialGitLabRead? = null,
     private val readGitStatus: (() -> Boolean) -> GitReadResult,
 ) : AutoCloseable {
@@ -135,11 +135,13 @@ internal class ManagedReadMcp(
             return toolResult(false, "System Codex did not supply the thread and turn IDs for this Git read.")
         }
         val key = TurnKey(threadId, turnId)
-        val (mode, turn) = activeTurn(key)
+        val turn = activeTurn(key)
             ?: return toolResult(false, "Git reading requires a matching active AI Code turn.")
-        val pending = { !closed.get() && turn.isActive && activeTurn(key)?.second === turn }
+        val pending = { !closed.get() && turn.lease.isActive && activeTurn(key)?.lease === turn.lease }
         if (!pending()) return toolResult(false, "The Git read was cancelled.")
-        val result = if (gitLab) checkNotNull(readGitLab).read(url, mode, pending) else readGitStatus(pending)
+        val result = if (gitLab) {
+            checkNotNull(readGitLab).read(url, turn.mode, { save -> turn.commit { !closed.get() && save() } }, pending)
+        } else readGitStatus(pending)
         return if (pending()) toolResult(result.success, result.detail)
         else toolResult(false, "The Git read was cancelled.")
     }
@@ -155,9 +157,9 @@ internal class ManagedReadMcp(
         putJsonArray("tools") {
             add(tool(STATUS_TOOL_NAME, "Read the current branch and working tree status of this IDEA tab's Git repository."))
             if (readGitLab != null) {
-                add(tool(GITLAB_TOOL_NAME, "Read GitLab merge requests on a host allowed in IDEA. Omit mrUrl to list open " +
-                    "merge requests for the current branch, or provide a GitLab HTTPS merge request URL for its details " +
-                    "and unresolved discussions."))
+                add(tool(GITLAB_TOOL_NAME, "Read GitLab merge requests. IDEA asks for access the first time you use a host. " +
+                    "Omit mrUrl to list open merge requests for the current branch, or provide a GitLab HTTPS merge request URL " +
+                    "for its details and unresolved discussions."))
             }
         }
     }

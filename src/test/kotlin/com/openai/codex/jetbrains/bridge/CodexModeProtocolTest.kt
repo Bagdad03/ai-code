@@ -1,5 +1,7 @@
 package com.openai.codex.jetbrains.bridge
 
+import com.openai.codex.jetbrains.settings.SystemGitLabSettings
+import com.openai.codex.jetbrains.terminal.CodexAccountProfile
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -76,6 +78,36 @@ class CodexModeProtocolTest {
         protocol.clientMessage(message("""{"method":"turn/interrupt","id":4,"params":{"threadId":"thread","turnId":"turn"}}"""))
         assertFalse(lease.isActive)
         assertNull(protocol.activeReadLease(key))
+    }
+
+    @Test
+    fun `GitLab approval cannot be saved while IDEA is stopping the read turn`() {
+        val relay = CodexModeProtocol(controller, ideaPromptEnabled = true)
+        startThread(relay)
+        relay.clientMessage(message("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}"""))
+        relay.serverMessage(message("""{"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}"""))
+        val key = TurnKey("thread", "turn")
+        val readTurn = requireNotNull(relay.activeReadTurn(key))
+        val settings = SystemGitLabSettings()
+        val profile = CodexAccountProfile.PRIMARY
+        val url = "https://git.example.com/team/project/-/merge_requests/12"
+        val reader = OfficialGitLabRead(
+            resolve = { supplied, _ -> supplied?.let(GitLabTarget::fromMergeRequestUrl) },
+            settings = settings,
+            profile = profile,
+            presenter = HttpsReadPresenter { _, _, _ -> error("Expected first access consent") },
+            firstReadPresenter = HttpsReadPresenter { _, _, approve -> approve(true) },
+            fetch = { _, _ -> error("Cancelled GitLab read must not run") },
+        )
+
+        val result = reader.read(url, readTurn.mode, { save ->
+            assertNotNull(relay.prepareIdeaInterrupt(key, controller.snapshot().promptRevision))
+            assertTrue(readTurn.lease.isActive)
+            readTurn.commit(save)
+        }) { relay.activeReadTurn(key)?.lease === readTurn.lease }
+        assertFalse(result.success)
+        assertTrue(result.detail.contains("cancelled"))
+        assertFalse(settings.allows(profile, "git.example.com"))
     }
 
     @Test
@@ -721,6 +753,82 @@ class CodexModeProtocolTest {
     }
 
     @Test
+    fun `Plan and Manual steer the active turn and keep its permissions until completion`() {
+        startThread()
+        assertTrue(controller.select(CodexMode.AUTO))
+        val start = upstream("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}""").obj("params")
+        assertEquals("workspaceWrite", start.obj("sandboxPolicy").stringAt("type"))
+        assertTrue(controller.choose(CodexMode.PLAN))
+        val plan = requireNotNull(controller.queuedMode())
+        assertNull(protocol.prepareModeSteer(plan))
+        protocol.serverMessage(message("""{"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}"""))
+
+        val planMessage = requireNotNull(protocol.prepareModeSteer(plan))
+        val params = planMessage.obj("params")
+        assertEquals("turn/steer", planMessage.stringAt("method"))
+        assertEquals("thread", params.stringAt("threadId"))
+        assertEquals("turn", params.stringAt("expectedTurnId"))
+        assertEquals(setOf("threadId", "expectedTurnId", "input"), params.keys)
+        assertTrue(params.getValue("input").jsonArray.single().jsonObject.stringAt("text")!!.contains("plan only"))
+        assertNull(protocol.prepareModeSteer(plan))
+        protocol.modeSteerResponded(planMessage.getValue("id") as JsonPrimitive, accepted = true)
+        assertNull(controller.snapshot().rejectedModeGuidance)
+
+        assertTrue(controller.choose(CodexMode.MANUAL))
+        val manual = requireNotNull(controller.queuedMode())
+        val manualMessage = requireNotNull(protocol.prepareModeSteer(manual)).obj("params")
+        assertTrue(manualMessage.getValue("input").jsonArray.single().jsonObject.stringAt("text")!!.contains("next request"))
+        assertTrue(protocol.mayForwardApproval("thread", "turn"))
+        assertNull(protocol.reviewLease("thread", "turn"))
+        assertEquals(CodexMode.AUTO, controller.snapshot().mode)
+        assertFalse(controller.snapshot().canSubmit)
+
+        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}"""))
+        assertNull(protocol.prepareModeSteer(manual))
+        assertEquals(CodexMode.MANUAL, controller.snapshot().mode)
+        val next = upstream("""{"id":4,"method":"turn/start","params":{"threadId":"thread","input":[]}}""").obj("params")
+        assertEquals("readOnly", next.obj("sandboxPolicy").stringAt("type"))
+        assertEquals("never", next.stringAt("approvalPolicy"))
+    }
+
+    @Test
+    fun `rejected guidance follows the current choice even after the turn finishes`() {
+        startThread()
+        assertTrue(controller.select(CodexMode.AUTO))
+        upstream("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}""")
+        protocol.serverMessage(message("""{"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}"""))
+        assertTrue(controller.choose(CodexMode.PLAN))
+        val plan = requireNotNull(protocol.prepareModeSteer(requireNotNull(controller.queuedMode())))
+        assertTrue(controller.choose(CodexMode.MANUAL))
+        val manual = requireNotNull(protocol.prepareModeSteer(requireNotNull(controller.queuedMode())))
+        protocol.modeSteerResponded(plan.getValue("id") as JsonPrimitive, accepted = false)
+        assertNull(controller.snapshot().rejectedModeGuidance)
+        assertTrue(protocol.mayForwardApproval("thread", "turn"))
+
+        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}"""))
+        protocol.modeSteerResponded(manual.getValue("id") as JsonPrimitive, accepted = false)
+        assertEquals(CodexMode.MANUAL, controller.snapshot().rejectedModeGuidance)
+        assertEquals(CodexMode.MANUAL, controller.snapshot().mode)
+        val next = upstream("""{"id":4,"method":"turn/start","params":{"threadId":"thread","input":[]}}""").obj("params")
+        assertEquals("readOnly", next.obj("sandboxPolicy").stringAt("type"))
+        assertNull(controller.snapshot().rejectedModeGuidance)
+    }
+
+    @Test
+    fun `a superseded mode selection and write modes do not steer the current turn`() {
+        startThread()
+        upstream("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}""")
+        protocol.serverMessage(message("""{"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}"""))
+        assertTrue(controller.choose(CodexMode.PLAN, fromShortcut = true))
+        val plan = requireNotNull(controller.queuedMode())
+        assertTrue(controller.choose(CodexMode.AUTO))
+        assertNull(protocol.prepareModeSteer(plan))
+        assertNull(protocol.prepareModeSteer(requireNotNull(controller.queuedMode())))
+        assertEquals(CodexMode.AUTO, controller.snapshot().nextMode)
+        assertNotNull(protocol.reviewLease("thread", "turn"))
+    }
+
+    @Test
     fun `interrupt invalidates the editable review before re-enabling mode selection`() {
         startThread()
         upstream("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}""")
@@ -970,11 +1078,11 @@ class CodexModeProtocolTest {
         assertTrue(controller.snapshot().canSubmit)
     }
 
-    private fun startThread() {
-        upstream("""{"id":1,"method":"initialize","params":{}}""")
-        protocol.serverMessage(message("""{"id":1,"result":{}}"""))
-        upstream("""{"id":2,"method":"thread/start","params":{}}""")
-        finishThreadStart()
+    private fun startThread(relay: CodexModeProtocol = protocol) {
+        assertNotNull(relay.clientMessage(message("""{"id":1,"method":"initialize","params":{}}""")).replacement)
+        relay.serverMessage(message("""{"id":1,"result":{}}"""))
+        assertNotNull(relay.clientMessage(message("""{"id":2,"method":"thread/start","params":{}}""")).replacement)
+        relay.serverMessage(threadStartResponse())
     }
 
     private fun finishThreadStart() {

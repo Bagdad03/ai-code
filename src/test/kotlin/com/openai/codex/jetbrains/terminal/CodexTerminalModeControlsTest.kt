@@ -67,6 +67,18 @@ class CodexTerminalModeControlsTest {
     }
 
     @Test
+    fun `footer shows when Codex rejected guidance for the active request`() {
+        connect()
+        modes.beginTurn(owner, "thread")
+        assertTrue(modes.choose(CodexMode.PLAN))
+        modes.rejectModeGuidance(owner, requireNotNull(modes.queuedMode()))
+
+        val status = terminalStatusText(modes.snapshot(), CodexAccountProfile.PRIMARY, hideQuotas = true)
+        assertTrue(status.contains("Manual mode"))
+        assertTrue(status.contains("Plan applies to the next request only"))
+    }
+
+    @Test
     fun `footer names the selected account before Codex connects and after a mode change`() {
         val profile = CodexAccountProfile.SECONDARY
         val email = "second_profile&team@example.invalid"

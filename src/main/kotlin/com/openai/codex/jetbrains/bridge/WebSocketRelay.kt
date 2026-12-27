@@ -50,6 +50,8 @@ private fun JsonPrimitive.isIdeaPromptId(): Boolean = isString && content.starts
 
 private fun JsonPrimitive.isIdeaInterruptId(): Boolean = isString && content.startsWith(IDEA_INTERRUPT_PREFIX)
 
+private fun JsonPrimitive.isModeSteerId(): Boolean = isString && content.startsWith(MODE_STEER_PREFIX)
+
 private const val EDITOR_CONFIG_PREFIX = "ai-code-editor-config:"
 private fun JsonPrimitive.isEditorConfigId(): Boolean = isString && content.startsWith(EDITOR_CONFIG_PREFIX)
 
@@ -140,6 +142,25 @@ internal class WebSocketRelay(
 
     @Volatile
     private var connectionUpstream: WebSocketFrames? = null
+
+    private val removeModeQueueListener = modeController.onModeQueued { choice ->
+        val upstream = connectionUpstream ?: return@onModeQueued
+        CompletableFuture.delayedExecutor(choice.steerDelayNanos(), TimeUnit.NANOSECONDS, executor).execute {
+            try {
+                sendModeSteer(upstream, choice)
+            } catch (error: IOException) {
+                failConnection(upstream, error)
+            }
+        }
+    }
+
+    private fun sendModeSteer(upstream: WebSocketFrames, choice: QueuedCodexMode) {
+        synchronized(ideaPromptDispatch) {
+            if (ideaPromptDisconnected || connectionUpstream !== upstream) return
+            val message = modeProtocol.prepareModeSteer(choice) ?: return
+            upstream.writeJson(message, masked = true)
+        }
+    }
 
     fun readTerminalEditorConfig(root: Path): CompletableFuture<JsonObject?> {
         val request = PendingEditorConfig(JsonPrimitive(EDITOR_CONFIG_PREFIX + UUID.randomUUID()), CompletableFuture())
@@ -493,7 +514,7 @@ internal class WebSocketRelay(
     ) {
         val id = JsonRpcMethodScanner.requestId(frame.payload)
         if (id?.let { it.isPrivateReadCallbackId() || it.isFileFeedbackId() || it.isIdeaPromptId() ||
-                it.isIdeaInterruptId() || it.isSubagentRequestId() || it.isEditorConfigId() } == true) return
+                it.isIdeaInterruptId() || it.isModeSteerId() || it.isSubagentRequestId() || it.isEditorConfigId() } == true) return
         val decision = modeProtocol.clientMessage(frame.payload)
         if (decision.resetIdeaPromptOffers || JsonRpcMethodScanner.find(frame.payload).changesCodexAccount()) {
             ideaPromptOffers?.clear()
@@ -604,6 +625,11 @@ internal class WebSocketRelay(
         val method = JsonRpcMethodScanner.find(frame.payload)
         val responseId = if (method == null) JsonRpcMethodScanner.requestId(frame.payload) else null
         startup?.received(responseId, frame.payload)
+        if (responseId?.isModeSteerId() == true) {
+            val accepted = frame.payload.jsonObjectOrNull()?.objectAt("result") != null
+            modeProtocol.modeSteerResponded(responseId, accepted)
+            return
+        }
         if (responseId?.isEditorConfigId() == true) {
             val request = pendingEditorConfig.get()
             if (request?.id == responseId) {
@@ -627,6 +653,9 @@ internal class WebSocketRelay(
         }
         val previousThread = modeController.snapshot().threadId
         val decision = modeProtocol.serverMessage(frame.payload, method)
+        if (!decision.stopRelay && (method == "turn/started" || responseId != null)) {
+            modeController.queuedMode()?.let { sendModeSteer(upstream, it) }
+        }
         if (previousThread != modeController.snapshot().threadId) {
             ideaPromptOffers?.clear()
             commandResponse.clear()
@@ -858,6 +887,7 @@ internal class WebSocketRelay(
     private data class PendingEditorConfig(val id: JsonPrimitive, val result: CompletableFuture<JsonObject?>)
 
     private fun closeReviews() {
+        removeModeQueueListener()
         modeProtocol.close()
         subagents.close()
         connectionUpstream = null

@@ -105,6 +105,12 @@ class NpmCodexUpdateTest {
         assertTrue(fixture.installs.isEmpty())
         assertEquals(offer.installed, fixture.installed)
 
+        var holderChecks = 0
+        assertThrows(NpmCodexUpdate.InstallationInUse::class.java) {
+            fixture.updater.install(offer) { ++holderChecks == 2 }
+        }
+        assertTrue(fixture.installs.isEmpty())
+
         fixture.updater.install(offer) { false }
         assertEquals(listOf(offer.version), fixture.installs)
     }

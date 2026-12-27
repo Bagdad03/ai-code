@@ -128,6 +128,14 @@ intellijPlatform {
                   <li>Improved startup when the Codex terminal client is slow to connect.</li>
                 </ul>
             """.trimIndent()
+        } else if (marketplaceRelease && project.version.toString() == "0.1.35") {
+            changeNotes = """
+                <ul>
+                  <li>Choose <strong>Plan</strong> or <strong>Manual</strong> during a response to guide Codex without interrupting the request. The selected mode's permissions apply to the next request.</li>
+                  <li>Confirm GitLab read access when AI Code first connects to a GitLab host for your project and Codex profile.</li>
+                  <li>Review the tabs using your System Codex installation across IDEA windows before updating it through npm. Tabs with unsent drafts stay open.</li>
+                </ul>
+            """.trimIndent()
         }
 
         vendor {

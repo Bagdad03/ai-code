@@ -66,6 +66,7 @@ internal class NpmCodexUpdate(
                 if (installed != offer.installed && !(installed == null && canRepair(offer))) {
                     throw IOException("The selected Codex installation changed. Wait for the next update check and try again.")
                 }
+                if (stillInUse()) throw InstallationInUse()
                 val failure = try {
                     run(npm, listOf("install", "--global", "--no-audit", "--no-fund", "--ignore-scripts",
                         "$PACKAGE@${offer.version}"), offer.prefix)

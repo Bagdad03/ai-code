@@ -1,12 +1,20 @@
 package com.openai.codex.jetbrains.bridge
 
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 internal enum class CodexMode(val displayName: String) {
     MANUAL("Manual"),
     WORKSPACE("Auto edits"),
     PLAN("Plan"),
     AUTO("Auto"),
+}
+
+internal class QueuedCodexMode(val mode: CodexMode, fromShortcut: Boolean) {
+    // Let quick Shift+Tab presses pass through an intermediate mode without steering the turn.
+    private val steerAt = System.nanoTime() + if (fromShortcut) TimeUnit.MILLISECONDS.toNanos(250) else 0L
+
+    fun steerDelayNanos(): Long = (steerAt - System.nanoTime()).coerceAtLeast(0L)
 }
 
 internal data class IdeaPromptActivity(
@@ -27,6 +35,9 @@ internal data class CodexModeSnapshot(
     val promptRevision: Long = 0,
     val ideaPromptActivity: IdeaPromptActivity? = null,
     val accountEmail: String? = null,
+    val turnRevision: Long = 0,
+    val canChoose: Boolean = false,
+    val rejectedModeGuidance: CodexMode? = null,
 )
 
 internal enum class ThreadAttachment {
@@ -74,22 +85,27 @@ internal class CodexModeController(
 ) {
     private var session: Any? = null
     private var selection = CodexMode.MANUAL
-    private var nextMode: CodexMode? = null
+    private var queuedMode: QueuedCodexMode? = null
+    private var lastModeChoice: QueuedCodexMode? = null
+    private var rejectedModeGuidance: CodexMode? = null
     private var planOnly = false
     private var threadId: String? = null
     private var threadChange: ThreadChange? = null
     private var reconnecting = false
     private var busy = false
     private var promptRevision = 0L
+    private var turnRevision = 0L
     private var ideaPromptActivity: IdeaPromptActivity? = null
     private var usage = CodexQuotaUsage()
     private var accountEmail: String? = null
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
+    private val queuedModeListeners = CopyOnWriteArrayList<(QueuedCodexMode) -> Unit>()
 
     @Synchronized
     fun snapshot(): CodexModeSnapshot = CodexModeSnapshot(
-        selection, !busy && !planOnly, threadId, usage, planOnly, nextMode, threadId != null && !busy, promptRevision,
-        ideaPromptActivity, accountEmail,
+        selection, !busy && !planOnly, threadId, usage, planOnly, queuedMode?.mode?.takeUnless { it == selection },
+        threadId != null && !busy, promptRevision, ideaPromptActivity, accountEmail, turnRevision, canChooseMode(),
+        rejectedModeGuidance,
     )
 
     @Synchronized
@@ -119,26 +135,58 @@ internal class CodexModeController(
         return { listeners.remove(listener) }
     }
 
+    fun onModeQueued(listener: (QueuedCodexMode) -> Unit): () -> Unit {
+        queuedModeListeners.add(listener)
+        return { queuedModeListeners.remove(listener) }
+    }
+
+    @Synchronized
+    fun queuedMode(): QueuedCodexMode? = queuedMode
+
     @Synchronized
     fun select(mode: CodexMode): Boolean {
         if (busy || planOnly) return false
         if (selection == mode) return true
         selection = mode
+        clearModeGuidance()
         publishChange()
         return true
     }
 
     @Synchronized
-    fun cycle(): Boolean {
-        if (threadId == null || planOnly || threadChange != null || reconnecting) return false
-        val modes = CodexMode.entries
-        val mode = nextMode ?: selection
-        val next = modes[(mode.ordinal + 1) % modes.size]
-        if (!busy) return select(next)
-        nextMode = next.takeUnless { it == selection }
+    fun choose(mode: CodexMode, fromShortcut: Boolean = false): Boolean {
+        if (!canChooseMode()) return false
+        if (!busy) return select(mode)
+        if ((queuedMode?.mode ?: selection) == mode) return true
+        val choice = QueuedCodexMode(mode, fromShortcut)
+        queuedMode = choice
+        lastModeChoice = choice
+        rejectedModeGuidance = null
         publishChange()
+        queuedModeListeners.forEach { it(choice) }
         return true
     }
+
+    @Synchronized
+    fun rejectModeGuidance(owner: Any, choice: QueuedCodexMode) {
+        if (session !== owner || lastModeChoice !== choice) return
+        rejectedModeGuidance = choice.mode
+        publishChange()
+    }
+
+    private fun clearModeGuidance() {
+        lastModeChoice = null
+        rejectedModeGuidance = null
+    }
+
+    @Synchronized
+    fun cycle(): Boolean {
+        val modes = CodexMode.entries
+        val mode = queuedMode?.mode ?: selection
+        return choose(modes[(mode.ordinal + 1) % modes.size], fromShortcut = true)
+    }
+
+    private fun canChooseMode(): Boolean = threadId != null && !planOnly && threadChange == null && !reconnecting
 
     @Synchronized
     fun updateUsage(owner: Any, update: (CodexQuotaUsage) -> CodexQuotaUsage) {
@@ -154,7 +202,8 @@ internal class CodexModeController(
         session?.let(::releaseThreads)
         session = owner
         selection = CodexMode.MANUAL
-        nextMode = null
+        queuedMode = null
+        clearModeGuidance()
         planOnly = false
         threadId = null
         busy = false
@@ -195,14 +244,15 @@ internal class CodexModeController(
         val attached = newThread != null && threads.bind(newThread, owner, editable = !planOnly)
         if (attached) {
             if (threadId != newThread) threads.release(threadId, owner)
+            clearModeGuidance()
             threadId = newThread
             this.planOnly = planOnly
             selection = when {
                 planOnly -> CodexMode.PLAN
-                reconnecting -> nextMode ?: selection
+                reconnecting -> queuedMode?.mode ?: selection
                 else -> CodexMode.MANUAL
             }
-            if (reconnecting) nextMode = null
+            if (reconnecting) queuedMode = null
             reconnecting = false
         } else if (pending.resumedThread != threadId) {
             threads.release(pending.resumedThread, owner)
@@ -216,6 +266,8 @@ internal class CodexModeController(
     @Synchronized
     fun beginTurn(owner: Any, requestedThread: String): CodexMode? {
         if (session !== owner || busy || threadId != requestedThread) return null
+        clearModeGuidance()
+        turnRevision++
         busy = true
         publishChange()
         return selection
@@ -227,7 +279,7 @@ internal class CodexModeController(
             selection != CodexMode.PLAN || mode == CodexMode.PLAN
         ) return false
         selection = mode
-        if (nextMode == mode) nextMode = null
+        if (queuedMode?.mode == mode) queuedMode = null
         publishChange()
         return true
     }
@@ -235,8 +287,8 @@ internal class CodexModeController(
     @Synchronized
     fun finishTurn(owner: Any) {
         if (session !== owner || !busy) return
-        nextMode?.let { selection = it }
-        nextMode = null
+        queuedMode?.let { selection = it.mode }
+        queuedMode = null
         busy = false
         ideaPromptActivity = null
         publishChange()
@@ -249,7 +301,8 @@ internal class CodexModeController(
         threadId = null
         reconnecting = false
         selection = CodexMode.MANUAL
-        nextMode = null
+        queuedMode = null
+        clearModeGuidance()
         planOnly = false
         ideaPromptActivity = null
         busy = threadChange != null

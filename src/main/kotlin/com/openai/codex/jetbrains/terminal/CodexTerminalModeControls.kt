@@ -52,11 +52,7 @@ internal fun installTerminalModeControls(
         addActionListener {
             if (renderingMode) return@addActionListener
             val selected = selectedItem as? CodexMode ?: return@addActionListener
-            val snapshot = modes.snapshot()
-            if (snapshot.threadId != null && snapshot.canChange && snapshot.mode != selected) {
-                modes.select(selected)
-                widget.requestFocus()
-            }
+            if (modes.choose(selected)) widget.requestFocus()
         }
     }
     val footer = JPanel(BorderLayout()).apply {
@@ -86,16 +82,17 @@ internal fun installTerminalModeControls(
         status.toolTipText = when {
             snapshot.threadId == null -> "Mode switching is available when Codex connects."
             snapshot.planOnly -> "This dialog is limited to Plan because it cannot use IDEA editing tools."
-            !snapshot.canChange -> "During a request, Shift+Tab chooses the mode for the next request."
+            snapshot.rejectedModeGuidance != null -> "Codex rejected guidance for the current request. The selected mode applies to the next request."
+            !snapshot.canChange -> "Plan and Manual send guidance to the current request. The selected mode's permissions apply to the next request."
             else -> "Shift+Tab switches to the next mode."
         }
         renderingMode = true
         try {
-            selector.selectedItem = snapshot.mode
+            selector.selectedItem = snapshot.nextMode ?: snapshot.mode
         } finally {
             renderingMode = false
         }
-        selector.isEnabled = snapshot.threadId != null && snapshot.canChange
+        selector.isEnabled = snapshot.canChoose
         selector.toolTipText = status.toolTipText
     }
 
@@ -141,7 +138,10 @@ internal fun terminalStatusText(
     hideQuotas: Boolean = false,
 ): String {
     val account = snapshot.accountEmail ?: profile.displayName
-    val next = snapshot.nextMode?.let { "  ·  Next: ${it.displayName}" }.orEmpty()
+    val next = when {
+        snapshot.rejectedModeGuidance != null -> "  ·  ${snapshot.rejectedModeGuidance.displayName} applies to the next request only"
+        else -> snapshot.nextMode?.let { "  ·  Next: ${it.displayName}" }.orEmpty()
+    }
     val status = "Account: $account  ·  ${snapshot.mode.displayName} mode$next"
     if (hideQuotas) return status
     val usage = snapshot.usage

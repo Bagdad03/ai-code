@@ -1,5 +1,9 @@
 package com.openai.codex.jetbrains.bridge
 
+import com.openai.codex.jetbrains.settings.SystemGitLabSettings
+import com.openai.codex.jetbrains.terminal.CodexAccountProfile
+import com.openai.codex.jetbrains.terminal.CodexAccountProfile.PRIMARY
+import com.openai.codex.jetbrains.terminal.CodexAccountProfile.SECONDARY
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -69,62 +73,158 @@ class OfficialGitLabReadTest {
     }
 
     @Test
-    fun gitLabReadRejectsUnapprovedHost() {
-        val read = OfficialGitLabRead(
-            resolve = { _, _ -> target },
-            hostAllowed = { it == "approved.example.com" },
-            presenter = HttpsReadPresenter { _, _, _ -> error("Unapproved host requested confirmation") },
-            fetch = { _, _ -> error("Unapproved host reached glab") },
-        )
+    fun `first read confirms once in every mode and later reads follow the mode`() {
         for (mode in CodexMode.entries) {
-            assertFalse(read.read(url, mode) { true }.success)
+            val settings = SystemGitLabSettings()
+            val events = mutableListOf<String>()
+            val read = official(
+                settings,
+                firstRead = HttpsReadPresenter { address, pending, approve ->
+                    assertEquals(url, address)
+                    assertTrue(pending())
+                    assertFalse(settings.allows(PRIMARY, target.host))
+                    events += "allow"
+                    approve(true)
+                },
+                laterRead = HttpsReadPresenter { _, _, approve ->
+                    events += "read"
+                    approve(true)
+                },
+                fetch = { _, pending ->
+                    assertTrue(pending())
+                    assertTrue(settings.allows(PRIMARY, target.host))
+                    events += "fetch"
+                    GitReadResult(true, "read")
+                },
+            )
+            assertTrue(read.read(url, mode, ReviewLease()::commitIfActive) { true }.success)
+            assertEquals(listOf("allow", "fetch"), events)
+            events.clear()
+            assertTrue(read.read(url, mode, ReviewLease()::commitIfActive) { true }.success)
+            assertEquals(if (mode == CodexMode.AUTO) listOf("fetch") else listOf("read", "fetch"), events)
         }
     }
 
     @Test
-    fun gitLabReadStopsOnTurnCancel() {
+    fun `declining and ending a turn leave the host unapproved`() {
+        val settings = SystemGitLabSettings()
+        val presenter = HttpsReadPresenter { _, _, approve -> approve(false) }
+        val declined = official(settings, firstRead = presenter)
+            .read(url, CodexMode.AUTO, ReviewLease()::commitIfActive) { true }
+        assertFalse(declined.success)
+        assertTrue(declined.detail.contains("declined"))
+        assertFalse(settings.allows(PRIMARY, target.host))
+
         val turn = ReviewLease()
-        val read = OfficialGitLabRead(
-            resolve = { _, _ -> target },
-            hostAllowed = { true },
-            presenter = HttpsReadPresenter { _, _, approve ->
+        var dismissals = 0
+        val cancelling = object : HttpsReadPresenter {
+            override fun present(address: String, isPending: () -> Boolean, complete: (Boolean) -> Unit) {
                 turn.cancel()
-                approve(true)
-            },
-            fetch = { _, _ -> error("Cancelled read reached glab") },
-        )
-        val result = read.read(url, CodexMode.MANUAL) { turn.isActive }
+                complete(true)
+            }
+
+            override fun dismissInactive() { dismissals++ }
+        }
+        val result = official(settings, firstRead = cancelling)
+            .read(url, CodexMode.MANUAL, turn::commitIfActive) { turn.isActive }
         assertFalse(result.success)
         assertTrue(result.detail.contains("cancelled"))
+        assertFalse(settings.allows(PRIMARY, target.host))
+        assertEquals(1, dismissals)
+        assertTrue(official(settings, firstRead = approve, fetch = readSuccessfully)
+            .read(url, CodexMode.AUTO, ReviewLease()::commitIfActive) { true }.success)
+    }
+
+    @Test
+    fun `approvals are scoped to the exact host project and profile`() {
+        val project = SystemGitLabSettings().apply { primaryHosts = "existing.example.com" }
+        val otherProject = SystemGitLabSettings()
+        val read = official(project, firstRead = approve, fetch = readSuccessfully)
+        assertTrue(read.read(url, CodexMode.AUTO, ReviewLease()::commitIfActive) { true }.success)
+        assertTrue(project.allows(PRIMARY, "existing.example.com"))
+        assertFalse(project.allows(PRIMARY, "sub.${target.host}"))
+        assertFalse(project.allows(SECONDARY, target.host))
+        assertFalse(otherProject.allows(PRIMARY, target.host))
+
+        val second = official(project, profile = SECONDARY, firstRead = approve, fetch = readSuccessfully)
+        assertTrue(second.read(url, CodexMode.AUTO, ReviewLease()::commitIfActive) { true }.success)
+        assertTrue(project.allows(SECONDARY, target.host))
+        project.primaryHosts = "existing.example.com"
+        assertFalse(project.allows(PRIMARY, target.host))
+        assertTrue(project.allows(SECONDARY, target.host))
+        val firstAgain = official(project, firstRead = HttpsReadPresenter { _, _, complete -> complete(false) })
+        assertFalse(firstAgain.read(url, CodexMode.AUTO, ReviewLease()::commitIfActive) { true }.success)
+        assertFalse(project.allows(PRIMARY, target.host))
+    }
+
+    @Test
+    fun `two tabs cannot open simultaneous first read prompts for the same project profile and host`() {
+        val settings = SystemGitLabSettings()
+        val decision = CompletableFuture<(Boolean) -> Unit>()
+        val first = official(settings, firstRead = HttpsReadPresenter { _, _, complete -> decision.complete(complete) },
+            fetch = readSuccessfully)
+        val task = FutureTask { first.read(url, CodexMode.AUTO, ReviewLease()::commitIfActive) { true } }
+        Thread.ofVirtual().start(task)
+        try {
+            val complete = decision.get(5, TimeUnit.SECONDS)
+            val second = official(settings)
+            val waiting = second.read(url, CodexMode.AUTO, ReviewLease()::commitIfActive) { true }
+            assertFalse(waiting.success)
+            assertTrue(waiting.detail.contains("already open"))
+            assertFalse(settings.allows(PRIMARY, target.host))
+            complete(true)
+            assertTrue(task.get(5, TimeUnit.SECONDS).success)
+            assertTrue(official(settings, fetch = readSuccessfully).read(url, CodexMode.AUTO, ReviewLease()::commitIfActive) { true }.success)
+        } finally {
+            task.cancel(true)
+        }
     }
 
     @Test
     fun `IDEA approval is required outside Auto and a revoked host discards the result`() {
-        var allowed = true
+        val settings = SystemGitLabSettings()
         var approvals = 0
-        val read = OfficialGitLabRead(
-            resolve = { _, _ -> target },
-            hostAllowed = { allowed },
-            presenter = HttpsReadPresenter { address, _, approve ->
+        val read = official(
+            settings,
+            laterRead = HttpsReadPresenter { address, _, approve ->
                 assertEquals(url, address)
                 approvals++
                 approve(true)
             },
             fetch = { _, pending ->
                 assertTrue(pending())
-                allowed = false
+                settings.primaryHosts = ""
                 assertFalse(pending())
                 GitReadResult(true, "private data")
             },
         )
         for (mode in CodexMode.entries) {
-            allowed = true
-            val result = read.read(url, mode) { true }
+            settings.primaryHosts = "GIT.EXAMPLE.COM"
+            val result = read.read(url, mode, ReviewLease()::commitIfActive) { true }
             assertFalse(result.success)
             assertFalse(result.detail.contains("private data"))
         }
         assertEquals(CodexMode.entries.size - 1, approvals)
     }
+
+    private val approve = HttpsReadPresenter { _, _, complete -> complete(true) }
+    private val unexpectedPrompt = HttpsReadPresenter { _, _, _ -> error("Unexpected GitLab prompt") }
+    private val readSuccessfully: (GitLabTarget, () -> Boolean) -> GitReadResult = { _, _ -> GitReadResult(true, "read") }
+
+    private fun official(
+        settings: SystemGitLabSettings,
+        profile: CodexAccountProfile = PRIMARY,
+        firstRead: HttpsReadPresenter = unexpectedPrompt,
+        laterRead: HttpsReadPresenter = unexpectedPrompt,
+        fetch: (GitLabTarget, () -> Boolean) -> GitReadResult = { _, _ -> error("Unexpected request to glab") },
+    ) = OfficialGitLabRead(
+        resolve = { _, _ -> target },
+        settings = settings,
+        profile = profile,
+        presenter = laterRead,
+        firstReadPresenter = firstRead,
+        fetch = fetch,
+    )
 
     @Test
     fun `IDEA network policy prevents glab from starting`() {

@@ -42,6 +42,7 @@ internal class BridgeSessionBundle private constructor(
     private val disposed = AtomicBoolean(false)
 
     fun launchCommand(): String = terminalCommand
+    fun launchFinished(): Boolean = Files.notExists(stateDirectory)
 
     fun editorSelectionFile(): Path? = editorSelection
 

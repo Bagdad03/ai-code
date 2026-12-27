@@ -6,6 +6,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
+import com.openai.codex.jetbrains.terminal.CodexAccountProfile
 import java.net.URI
 import javax.swing.JComponent
 
@@ -25,6 +26,7 @@ internal class JetBrainsHttpsReadPresenter(
     private val project: Project,
     private val tabName: String,
     private val gitLab: Boolean = false,
+    private val firstGitLabReadProfile: CodexAccountProfile? = null,
 ) : HttpsReadPresenter {
     // Access only on the dispatch thread.
     private var active: Pair<HttpsDialog, () -> Boolean>? = null
@@ -36,7 +38,7 @@ internal class JetBrainsHttpsReadPresenter(
                 return@invokeLater
             }
             val approved = runCatching {
-                val dialog = HttpsDialog(project, tabName, address, gitLab)
+                val dialog = HttpsDialog(project, tabName, address, gitLab, firstGitLabReadProfile)
                 active = dialog to isPending
                 try {
                     dialog.showAndGet() && isPending()
@@ -56,11 +58,25 @@ internal class JetBrainsHttpsReadPresenter(
         }, ModalityState.any())
     }
 
-    private class HttpsDialog(project: Project, tabName: String, address: String, gitLab: Boolean) : DialogWrapper(project) {
+    private class HttpsDialog(
+        project: Project,
+        tabName: String,
+        address: String,
+        gitLab: Boolean,
+        firstGitLabReadProfile: CodexAccountProfile?,
+    ) : DialogWrapper(project) {
         private val details = JBTextArea(
-            "$address\n\n" + if (gitLab) "Allows reading the requested merge request information, including its result pages."
-                else "Includes redirects to addresses allowed by network policy.",
-            4,
+            when {
+                firstGitLabReadProfile != null ->
+                    "GitLab host: ${URI(address).host}\n" +
+                        "IDEA project: ${project.name}\n" +
+                        "Codex profile: ${firstGitLabReadProfile.displayName}\n\n" +
+                        "Allow and Read saves access to this host for this project and profile, " +
+                        "then reads the requested merge request information using the saved glab login.\n\n$address"
+                gitLab -> "$address\n\nAllows reading the requested merge request information, including its result pages."
+                else -> "$address\n\nIncludes redirects to addresses allowed by network policy."
+            },
+            if (firstGitLabReadProfile != null) 9 else 4,
             72,
         ).apply {
             isEditable = false
@@ -70,8 +86,13 @@ internal class JetBrainsHttpsReadPresenter(
         }
 
         init {
-            title = if (gitLab) "Read GitLab Merge Requests? ($tabName)" else "Open This HTTPS Address? ($tabName)"
-            setOKButtonText(if (gitLab) "Read" else "Open")
+            val (question, action) = when {
+                firstGitLabReadProfile != null -> "Allow GitLab Access?" to "Allow and Read"
+                gitLab -> "Read GitLab Merge Requests?" to "Read"
+                else -> "Open This HTTPS Address?" to "Open"
+            }
+            title = "$question ($tabName)"
+            setOKButtonText(action)
             okAction.putValue(DEFAULT_ACTION, false)
             cancelAction.putValue(DEFAULT_ACTION, true)
             init()

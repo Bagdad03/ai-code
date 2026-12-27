@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JButton
 import javax.swing.SwingUtilities
+import javax.swing.Timer
 
 private const val MANAGED_READS_UNSUPPORTED = "This Windows AI Code package does not support profiles requiring managed HTTPS or GitLab access."
 
@@ -217,8 +218,50 @@ private class JetBrainsTerminalSessionFactory(
                     { activeModes() === modes }, activeTabRevision, lifetime,
                 )
             } else null
+            val relay = bridge.ideaPromptRelay()
+            val updateButton = systemExecutable?.takeIf { OS.CURRENT == OS.Windows && CpuArch.isIntel64() }?.let { executable ->
+                fun updateSnapshot(): CodexUpdateSnapshot? {
+                    if (relay == null || relay.ideaPromptDisconnected || systemKeys == null) return null
+                    val snapshot = modes.snapshot()
+                    val thread = snapshot.threadId ?: return null
+                    return CodexUpdateSnapshot(
+                        CodexUpdateExitState(
+                            thread, snapshot.promptRevision, systemKeys.inputRevision, snapshot.turnRevision,
+                            snapshot.canSubmit, relay.activeInterruptTarget(),
+                        ),
+                        screen?.referenceInput(requireShowing = false)?.empty,
+                    )
+                }
+                val session = CodexUpdateSession(
+                    "${project.name} / $tabName",
+                    { !bridge.launchFinished() },
+                    ::updateSnapshot,
+                    { turn, revision -> relay?.interruptIdeaPrompt(turn, revision) },
+                    exit = { expected ->
+                        val connector = terminal.ttyConnector
+                        if (updateSnapshot() == CodexUpdateSnapshot(expected, true) &&
+                            expected.idle && connector?.isConnected == true
+                        ) {
+                            // Codex owns this quit shortcut and checks its composer before exiting.
+                            runCatching { connector.write("\u0004\u0004") }.onSuccess {
+                                val close = Timer(250, null)
+                                close.addActionListener {
+                                    if (systemKeys?.inputRevision != expected.inputRevision) {
+                                        close.stop()
+                                    } else if (bridge.launchFinished()) {
+                                        close.stop()
+                                        manager.getContainer(terminal)?.content?.let(manager::closeConfirmedCodexTab)
+                                    }
+                                }
+                                Disposer.register(lifetime) { close.stop() }
+                                close.start()
+                            }.isSuccess
+                        } else false
+                    },
+                )
+                service<SystemCodexUpdateControls>().button(project, executable, lifetime, session)
+            }
             manager.getContainer(terminal)?.wrapperPanel?.let { wrapper ->
-                val relay = bridge.ideaPromptRelay()
                 val selectionControls = if (relay != null && systemKeys != null) {
                     installSystemCodexSelection(
                         workingDirectory, modes, relay, lifetime, editorSelections, terminal, systemKeys,
@@ -228,39 +271,12 @@ private class JetBrainsTerminalSessionFactory(
                 if (relay != null && screen != null && systemKeys != null) {
                     installSystemCodexNextPrompt(terminal, screen, modes, relay, lifetime, systemKeys)
                 }
-                fun exitState(): CodexUpdateExitState? {
-                    if (relay == null || relay.ideaPromptDisconnected || systemKeys == null ||
-                        screen?.referenceInput(requireShowing = false)?.empty != true
-                    ) return null
-                    val snapshot = modes.snapshot()
-                    val thread = snapshot.threadId ?: return null
-                    return CodexUpdateExitState(
-                        thread, snapshot.promptRevision, systemKeys.inputRevision,
-                        snapshot.canSubmit, relay.activeInterruptTarget(),
-                    )
-                }
                 installTerminalModeControls(
                     terminal, wrapper, modes, lifetime, profile,
                     attachmentControls = selectionControls,
                     subagentControls = createSubagentPanel(bridge.subagentActivity(), lifetime),
                     restartButton = restartButton,
-                    updateButton = systemExecutable?.takeIf { OS.CURRENT == OS.Windows && CpuArch.isIntel64() }
-                        ?.let { executable ->
-                            val session = CodexUpdateSession(
-                                "${project.name} / $tabName",
-                                { relay != null && (!relay.ideaPromptDisconnected || relay.ideaPromptReconnecting) },
-                                ::exitState,
-                                { turn, revision -> relay?.interruptIdeaPrompt(turn, revision) },
-                                exit = {
-                                    val connector = terminal.ttyConnector
-                                    if (exitState()?.idle == true && connector?.isConnected == true) {
-                                        // Codex owns this quit shortcut and checks its composer before exiting.
-                                        runCatching { connector.write("\u0004\u0004") }.isSuccess
-                                    } else false
-                                },
-                            )
-                            service<SystemCodexUpdateControls>().button(project, executable, lifetime, session)
-                        },
+                    updateButton = updateButton,
                     nextPromptControls = screen?.let { current ->
                         bridge.fallbackPromptOffers()?.let { createTerminalFallbackPrompt(terminal, current, modes, it, lifetime) }
                     },
@@ -545,15 +561,8 @@ private class JetBrainsTerminalSession(
     fun closeReplaced() {
         replaced = true
         if (!lifetime.isDisposed) Disposer.dispose(lifetime)
-        content()?.let { content ->
-            // The replacement is already open, so the old tab can close without confirmation.
-            content.putUserData(Content.TEMPORARY_REMOVED_KEY, true)
-            try {
-                manager.closeTab(content)
-            } finally {
-                content.putUserData(Content.TEMPORARY_REMOVED_KEY, null)
-            }
-        }
+        // The replacement is already open, so the old tab can close without confirmation.
+        content()?.let(manager::closeConfirmedCodexTab)
         runCatching { widget.ttyConnector?.close() }
     }
 
@@ -603,6 +612,15 @@ private class JetBrainsTerminalSession(
 
     private companion object {
         const val COMMAND_STATE_POLL_MILLIS = 250L
+    }
+}
+
+private fun TerminalToolWindowManager.closeConfirmedCodexTab(content: Content) {
+    content.putUserData(Content.TEMPORARY_REMOVED_KEY, true)
+    try {
+        closeTab(content)
+    } finally {
+        content.putUserData(Content.TEMPORARY_REMOVED_KEY, null)
     }
 }
 

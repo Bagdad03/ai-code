@@ -1,5 +1,8 @@
 package com.openai.codex.jetbrains.bridge
 
+import com.openai.codex.jetbrains.settings.SystemGitLabSettings
+import com.openai.codex.jetbrains.terminal.CodexAccountProfile
+
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -85,8 +88,10 @@ class ManagedReadMcpTest {
         val url = "https://git.example.com/team/project/-/merge_requests/12"
         val gitLab = OfficialGitLabRead(
             resolve = { supplied, _ -> supplied?.let(GitLabTarget::fromMergeRequestUrl) },
-            hostAllowed = { it == "git.example.com" },
-            presenter = HttpsReadPresenter { _, _, approve -> approve(true) },
+            settings = SystemGitLabSettings(),
+            profile = CodexAccountProfile.PRIMARY,
+            presenter = HttpsReadPresenter { _, _, _ -> error("First read should only require one confirmation") },
+            firstReadPresenter = HttpsReadPresenter { _, _, approve -> approve(true) },
             fetch = { _, _ ->
                 calls.incrementAndGet()
                 GitReadResult(true, "test merge request")
@@ -110,7 +115,7 @@ class ManagedReadMcpTest {
 
     private fun activeLease(key: TurnKey) = lease.get()
         ?.takeIf { key == TurnKey("tab-thread", "active-turn") }
-        ?.let { CodexMode.MANUAL to it }
+        ?.let { ActiveReadTurn(CodexMode.MANUAL, it, it::commitIfActive) }
 
     private fun server(secret: String = token) = ManagedReadMcp(secret, ::activeLease) {
         calls.incrementAndGet()

@@ -12,7 +12,7 @@ For a GitHub ZIP, select **Settings > Plugins > Install Plugin from Disk**. Mark
 
 Ordinary accounts use the Codex CLI installed on IDEA's PATH. In **Settings > Tools > AI Code**, set **System Codex executable** to an absolute path to select a specific installation. On Windows, AI Code accepts `codex.exe` and `codex.cmd`. If IDEA cannot find the CLI, **How to install Codex CLI** opens the official installation instructions. After installation, reopen AI Code to choose an account.
 
-On Windows x64, **Update Codex to …** appears when the selected global npm installation has a newer stable release. Confirm the version and choose whether to wait or exit eligible sessions in this IDEA. Review drafts and attachments in their tabs and confirm separately before stopping a request. Exit sessions from other terminals using the same npm installation there. The update starts when the installation is free. Cancel it from the terminal footer or the waiting notification. Closing IDEA cancels the wait.
+On Windows x64, **Update Codex to …** appears when the selected global npm installation has a newer stable release. One confirmation lists the AI Code tabs using that installation across all IDEA windows of the current Windows user. Choose whether to wait for active replies or stop the listed requests before closing their tabs. Tabs with drafts or an unverified state stay open. Use **Show Codex processes** in the waiting notification to find external processes to close manually. npm starts when the installation is free. Cancel the wait from the terminal footer or the notification, or close the IDEA instance that started the update.
 
 Before opening a tab for an account whose organization requires managed HTTPS or GitLab, mark that account in AI Code settings. Apply this setting before first use or when moving an account to a managed workspace. AI Code also checks for a system requirements file, Windows Group Policy, managed GitLab proxy variables and cached enterprise policy. Packages with Bundled use its managed runtime for these profiles.
 
@@ -27,7 +27,7 @@ Select **Check sign-in and show both Codex account emails** to see saved sign-in
 | Plan | Codex explores the project and produces a plan in the terminal. The project is read-only. |
 | Auto | Codex writes inside the workspace and routes eligible approvals to the Codex Auto-review service. |
 
-Press **Shift+Tab** in the AI Code input to cycle through the modes above, or choose a mode in the footer beside **Restart Codex**. Each conversation starts in Manual and has its own mode indicator. During a request, **Shift+Tab** queues a mode and shows it under **Next**. The queued mode takes effect when the request finishes. **Send to AI Code** in the editor context menu uses the last selected AI Code tab.
+Press **Shift+Tab** in the AI Code input to cycle through the modes above, or choose a mode in the footer beside **Restart Codex**. Each conversation starts in Manual and has its own mode indicator. During a request, the footer shows your choice under **Next**. Choosing **Plan** asks Codex to focus on planning for the rest of the request. Choosing **Manual** asks Codex to stop direct edits and prepare changes for review. Codex continues the request, and the selected mode's permissions and tools apply to the next request. **Send to AI Code** in the editor context menu uses the last selected AI Code tab.
 
 Codex can ask interactive multiple-choice questions in the terminal in all four modes. When Codex has answer text for a request with a command, the **Current response** panel opens automatically beside the terminal. Close it to restore the full terminal width for the rest of that request.
 
@@ -51,7 +51,7 @@ With Bundled, ask Codex to read an HTTPS document in any AI Code mode. IDEA asks
 
 Ask Codex for the current branch and working-copy status, the open merge requests of the current branch, or details and unresolved discussions for a GitLab merge request URL. These tools are available in all modes with the bundled App Server. Git runs from IDEA's PATH and reads the current workspace locally. GitLab reads prompt once per operation in Plan, Manual, and Auto edits. Auto runs policy-approved reads immediately.
 
-For System Codex, allow the GitLab host for each account under **Settings > Tools > AI Code > GitLab**. Install `glab` on IDEA's PATH and sign in to that host. System Codex uses the existing `glab` login for direct reads.
+For System Codex, install `glab` on IDEA's PATH and sign in to the GitLab host. The first read asks in IDEA for permission to save access to that host for the current project and Codex profile and proceed with the read. Later reads on that host ask again in Plan, Manual, and Auto edits. Auto reads directly. To revoke access, remove the host under **Settings > Tools > AI Code > GitLab**.
 
 The local read reports staged, unstaged, and untracked paths. It uses a private index snapshot with external Git filters disabled and does not descend into submodules. Split indexes are reported as unsupported by this reader.
 

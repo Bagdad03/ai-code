@@ -12,41 +12,77 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal class OfficialGitLabRead(
     private val resolve: (String?, () -> Boolean) -> GitLabTarget?,
-    private val hostAllowed: (String) -> Boolean,
+    private val settings: SystemGitLabSettings,
+    private val profile: CodexAccountProfile,
     private val presenter: HttpsReadPresenter,
+    private val firstReadPresenter: HttpsReadPresenter,
     private val fetch: (GitLabTarget, () -> Boolean) -> GitReadResult,
+    private val projectActive: () -> Boolean = { true },
 ) {
     private val confirming = AtomicBoolean()
 
-    fun read(url: String?, mode: CodexMode, turnActive: () -> Boolean): GitReadResult {
-        if (!turnActive()) return cancelled()
-        val target = resolve(url, turnActive)
-        if (!turnActive()) return cancelled()
+    fun read(
+        url: String?,
+        mode: CodexMode,
+        commitApproval: (() -> Boolean) -> Boolean,
+        turnActive: () -> Boolean,
+    ): GitReadResult {
+        val reader = Thread.currentThread()
+        val active = { !reader.isInterrupted && projectActive() && turnActive() }
+        if (!active()) return cancelled()
+        val target = resolve(url, active)
+        if (!active()) return cancelled()
         if (target == null) {
             return GitReadResult(false, if (url == null) {
                 "Could not identify the current Git branch and remote. Provide a GitLab HTTPS merge request link."
             } else "Use a GitLab HTTPS merge request link with a project and merge request number.")
         }
-        if (!hostAllowed(target.host)) {
-            return GitReadResult(false, "Allow ${target.host} for this profile in IDEA Settings → Tools → AI Code → GitLab.")
-        }
-        val pending = { turnActive() && hostAllowed(target.host) }
+        val host = target.host
+        val pending = { active() && settings.allows(profile, host) }
         return try {
-            if (mode != CodexMode.AUTO && !confirm(target.url, pending)) {
-                if (pending()) GitReadResult(false, "GitLab reading was declined in IDEA.") else cancelled()
-            } else if (pending()) {
-                val result = fetch(target, pending)
-                if (pending()) result else cancelled()
-            } else cancelled()
+            var approvedForRequest = false
+            if (!settings.allows(profile, host)) {
+                if (!settings.beginHostApproval(profile, host)) {
+                    return if (active()) GitReadResult(false, "GitLab access confirmation for $host is already open in IDEA.")
+                    else cancelled()
+                }
+                try {
+                    if (!settings.allows(profile, host)) {
+                        rejection(firstReadPresenter, target.url, active)?.let { return it }
+                        if (!commitApproval {
+                                !reader.isInterrupted && projectActive() && settings.rememberHost(profile, host)
+                            }
+                        ) return cancelled()
+                        approvedForRequest = true
+                    }
+                } finally {
+                    settings.endHostApproval(profile, host)
+                }
+            }
+            if (!approvedForRequest && mode != CodexMode.AUTO) {
+                rejection(presenter, target.url, pending)?.let { return it }
+            }
+            if (!pending()) return cancelled()
+            val result = fetch(target, pending)
+            if (pending()) result else cancelled()
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             cancelled()
         }
     }
 
-    fun dismissInactive() = presenter.dismissInactive()
+    fun dismissInactive() {
+        presenter.dismissInactive()
+        firstReadPresenter.dismissInactive()
+    }
 
-    private fun confirm(url: String, pending: () -> Boolean): Boolean {
+    private fun rejection(presenter: HttpsReadPresenter, url: String, pending: () -> Boolean): GitReadResult? {
+        if (!pending()) return cancelled()
+        if (confirm(presenter, url, pending)) return null
+        return if (pending()) GitReadResult(false, "GitLab reading was declined in IDEA.") else cancelled()
+    }
+
+    private fun confirm(presenter: HttpsReadPresenter, url: String, pending: () -> Boolean): Boolean {
         if (!confirming.compareAndSet(false, true)) return false
         val answer = CompletableFuture<Boolean>()
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
@@ -63,8 +99,8 @@ internal class OfficialGitLabRead(
             answer.getNow(false) && pending()
         } finally {
             answer.complete(false)
-            presenter.dismissInactive()
             confirming.set(false)
+            presenter.dismissInactive()
         }
     }
 
@@ -85,9 +121,12 @@ internal class OfficialGitLabRead(
                     if (url != null) GitLabTarget.fromMergeRequestUrl(url)
                     else git.branchRemote(pending)?.let { (branch, remote) -> GitLabTarget.fromRemote(remote, branch) }
                 },
-                hostAllowed = { !project.isDisposed && settings.allows(profile, it) },
+                settings = settings,
+                profile = profile,
                 presenter = JetBrainsHttpsReadPresenter(project, tabName, gitLab = true),
+                firstReadPresenter = JetBrainsHttpsReadPresenter(project, tabName, gitLab = true, firstGitLabReadProfile = profile),
                 fetch = glab::read,
+                projectActive = { !project.isDisposed },
             )
         }
     }
