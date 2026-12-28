@@ -2,7 +2,6 @@ package com.openai.codex.jetbrains.terminal
 
 import com.intellij.execution.ExecutionException
 import com.intellij.execution.configurations.GeneralCommandLine
-import com.intellij.execution.configurations.PathEnvironmentVariableUtil
 import com.intellij.execution.process.CapturingProcessHandler
 import java.io.IOException
 import java.nio.channels.FileChannel
@@ -129,7 +128,7 @@ internal class NpmCodexUpdate(
         private val STABLE_VERSION = Regex("""(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}""")
 
         fun fromPath(): NpmCodexUpdate? {
-            val npm = PathEnvironmentVariableUtil.findInPath("npm.cmd")?.toPath() ?: return null
+            val npm = findNpmCommand() ?: return null
             return NpmCodexUpdate(npm, ::runUpdateCommand)
         }
 

@@ -8,7 +8,7 @@ class CodexAccountLookupTest {
     fun `CLI discovery uses the IDEA PATH order and prefers an executable within the same directory`() {
         val temporary = java.nio.file.Files.createTempDirectory("aicode-path")
         try {
-            val wrappers = java.nio.file.Files.createDirectory(temporary.resolve("with spaces"))
+            val wrappers = java.nio.file.Files.createDirectory(temporary.resolve("with spaces;tools"))
             val binaries = java.nio.file.Files.createDirectory(temporary.resolve("bin"))
             val batch = java.nio.file.Files.createFile(wrappers.resolve("codex.cmd"))
             val exe = java.nio.file.Files.createFile(binaries.resolve("codex.exe"))

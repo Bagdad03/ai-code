@@ -1,6 +1,6 @@
 package com.openai.codex.jetbrains.bridge
 
-import com.intellij.util.net.HttpConfigurable
+import com.intellij.util.net.HttpConnectionUtils
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -37,7 +37,7 @@ internal class GitHubCodexReleaseSource : OfficialCodexReleaseSource {
     private fun get(start: URI, accept: String): InputStream {
         var uri = start
         repeat(5) {
-            val connection = HttpConfigurable.getInstance().openHttpConnection(uri.toString())
+            val connection = HttpConnectionUtils.openHttpConnection(uri.toString())
             try {
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 10_000

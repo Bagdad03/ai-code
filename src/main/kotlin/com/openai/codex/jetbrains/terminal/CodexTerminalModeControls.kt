@@ -27,6 +27,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
@@ -48,7 +49,17 @@ internal fun installTerminalModeControls(
     var renderingMode = false
     val selector = ComboBox(CodexMode.entries.toTypedArray()).apply {
         accessibleContext.accessibleName = "AI Code Mode"
-        renderer = SimpleListCellRenderer.create("") { it.displayName }
+        renderer = object : SimpleListCellRenderer<CodexMode>() {
+            override fun customize(
+                list: JList<out CodexMode>,
+                value: CodexMode?,
+                index: Int,
+                selected: Boolean,
+                hasFocus: Boolean,
+            ) {
+                text = value?.displayName.orEmpty()
+            }
+        }
         addActionListener {
             if (renderingMode) return@addActionListener
             val selected = selectedItem as? CodexMode ?: return@addActionListener

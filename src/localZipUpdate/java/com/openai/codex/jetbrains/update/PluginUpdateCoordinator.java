@@ -20,7 +20,7 @@ import com.intellij.openapi.extensions.PluginDescriptor;
 import com.intellij.openapi.extensions.PluginId;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.project.ProjectManager;
-import com.intellij.openapi.util.io.FileUtil;
+import com.intellij.openapi.util.io.NioFiles;
 import com.intellij.util.text.VersionComparatorUtil;
 
 import java.io.IOException;
@@ -88,7 +88,7 @@ public final class PluginUpdateCoordinator {
                 notify(project, message, NotificationType.ERROR);
             } finally {
                 try (loader; reservation) {
-                    FileUtil.delete(work);
+                    NioFiles.deleteRecursively(work);
                 } catch (IOException failure) {
                     LOG.warn("Could not release AI Code update resources at " + work, failure);
                 }
@@ -221,7 +221,7 @@ public final class PluginUpdateCoordinator {
             try {
                 try {
                     if (isActive(target)) throw new IOException("The replacement is still loaded.");
-                    FileUtil.delete(target);
+                    NioFiles.deleteRecursively(target);
                 } catch (IOException deferred) {
                     StartupActionScriptManager.addActionCommand(new StartupActionScriptManager.DeleteCommand(target));
                 }

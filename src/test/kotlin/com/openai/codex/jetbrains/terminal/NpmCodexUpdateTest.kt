@@ -18,6 +18,54 @@ class NpmCodexUpdateTest {
     val folder = TemporaryFolder()
     private val temp: Path get() = folder.root.toPath()
 
+    private fun createNpm(directory: Path): Path {
+        val command = Files.createFile(directory.resolve("npm.cmd"))
+        assertTrue(command.toFile().setExecutable(true))
+        return command
+    }
+
+    @Test
+    fun `npm lookup respects PATH order including quoted directories with spaces`() {
+        val first = Files.createDirectory(temp.resolve("first node"))
+        val second = Files.createDirectory(temp.resolve("second node"))
+        val firstNpm = createNpm(first)
+        val secondNpm = createNpm(second)
+
+        assertEquals(firstNpm, findNpmCommand(mapOf("Path" to "\"$first\";$second")))
+        assertEquals(secondNpm, findNpmCommand(mapOf("PATH" to "$second;$first")))
+    }
+
+    @Test
+    fun `npm lookup never searches a prefix of a quoted PATH entry containing a semicolon`() {
+        val prefix = Files.createDirectory(temp.resolve("node js"))
+        createNpm(prefix)
+        val quoted = Files.createDirectory(temp.resolve("node js;other"))
+        val fallback = Files.createDirectory(temp.resolve("fallback"))
+        val environment = mapOf("Path" to "\"$quoted\";$fallback")
+
+        assertNull(findNpmCommand(environment))
+        assertEquals(createNpm(fallback), findNpmCommand(environment))
+        assertEquals(createNpm(quoted), findNpmCommand(environment))
+    }
+
+    @Test
+    fun `npm lookup ignores an unterminated quoted PATH entry`() {
+        val bin = Files.createDirectory(temp.resolve("bin"))
+        createNpm(bin)
+        assertNull(findNpmCommand(mapOf("Path" to "\"$bin;$bin")))
+    }
+
+    @Test
+    fun `npm lookup skips invalid entries and requires a regular file`() {
+        Files.createDirectory(temp.resolve("npm.cmd"))
+        assertNull(findNpmCommand(emptyMap()))
+        val invalid = ";relative;\u0000;$temp"
+        assertNull(findNpmCommand(mapOf("Path" to invalid)))
+        val bin = Files.createDirectory(temp.resolve("bin"))
+        val npm = createNpm(bin)
+        assertEquals(npm, findNpmCommand(mapOf("Path" to "$invalid;$bin")))
+    }
+
     @Test
     fun `offers a newer stable release for the selected npm shim and native executable`() {
         val fixture = Fixture()
