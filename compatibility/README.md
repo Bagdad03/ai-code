@@ -11,7 +11,8 @@ Run on an interactive Windows desktop with Python 3.11+, Git, JDK 25 (`JAVA_HOME
 ```powershell
 python compatibility/windows_release_gate.py `
     out/windows-zips/codex-cli-review-0.1.37-windows-x86_64.zip `
-    --sha256 05fb6e7f2fc68b0c353b728a2c52dbce025d32381f00872e53aef3e69b0f41d8 `
+    --sha256 0dc6bd9b2b5071d7ddea3fdd808f46f5f451f18ce8b3db2752f05d97aebbb996 `
+    --check-fast --check-prompt `
     --idea 'C:\path\to\IDEA 2026.2' 'C:\path\to\IDEA 2026.3'
 if ($LASTEXITCODE -ne 0) { throw 'Windows release check failed' }
 ```
@@ -19,6 +20,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows release check failed' }
 Use `--marketplace` for the Marketplace layout. Use `--jdk <directory>` and `--cli <codex.exe>` to override discovery. The script checks the ZIP and both build numbers before launching each IDEA build in turn with an isolated profile. Leave its windows alone during the run. Each instance installs the ZIP through **Settings > Plugins > Install Plugin from Disk**, restarts, checks the loaded version and compares installed files with the archive.
 
 The test opens a file in one Git root and selects the other root in **Open AI Code**. It drives three native `/review` commands and a follow-up in the same terminal. A loopback server uses synthetic credentials and scripted Responses API events to exercise the real Git tools without paid model requests. The checks cover large patches read by path, staged and unstaged edits, renames, ignored files, untracked text and binary files, CRLF, and movement of `main` before and after the first diff. Both repositories must finish with their original files, staged entries and refs.
+
+With `--check-fast`, the test binds F8 to `toggle_fast_mode` in the isolated Codex profile. After the follow-up it sends F8 twice and checks that the visible IDEA footer shows Fast and then clears it. The model, context usage and session label must be visible throughout. Omit the flag for older plugins without this footer.
+
+With `--check-prompt`, the test checks that the same follow-up suggestion stays visible across Shift+Tab, focus on the mode selector, a footer mode change and Backspace on an empty line. It delays terminal echo after typing and staging an editor selection to check that Tab neither queues input nor appends the suggestion to the draft. Clearing the draft restores the suggestion and Tab inserts it without submitting.
 
 The command exits nonzero on failure. Each run prints the isolated profile paths under `build/release-check/`. Inspect `progress.txt`, `terminal.txt` and `log/idea.log` there. The profiles include IDE caches and can take about 1 GB per pair. Remove old test profiles after the IDEs exit when you no longer need the diagnostics.
 

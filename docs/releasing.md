@@ -11,6 +11,12 @@ Both Windows ZIPs use an installed System Codex CLI (`codex.exe` or `codex.cmd`)
 
 The **Update Codex to …** button updates an eligible System Codex npm installation in either target. It operates independently of AI Code plugin updates.
 
+### Verification of the ZIP updater
+
+The GitHub build uses IntelliJ's internal plugin management APIs in `PluginUpdateCoordinator` to validate the ZIP, unload the running plugin and restore it if activation fails. The standalone verifier reports `Compatible` with internal API usage on IDEA 262 and 263. The strict Gradle `verifyPlugin` task treats `INTERNAL_API_USAGES` as a failure. Record this result separately from the runtime update tests.
+
+The Marketplace build excludes `src/localZipUpdate`. Verify this ZIP independently and investigate any internal API usage in its report. Use `--marketplace` with the Windows release check for this archive.
+
 ## Build and verify Windows ZIPs
 
 Use JDK 25 and build against an installed IDEA 2026.2. Set `$version` to the release version and `$ideaPath` to the IDEA installation directory. The Marketplace ZIP has the plain plugin version. The GitHub descriptor appends `-windows-x86_64`.

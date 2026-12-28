@@ -8,11 +8,13 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.util.UUID
+import kotlin.math.roundToInt
 
 internal const val IDEA_INTERRUPT_PREFIX = "ai-code-idea-interrupt:"
 internal const val MODE_STEER_PREFIX = "ai-code-mode-steer:"
@@ -154,6 +156,7 @@ internal class CodexModeProtocol(
                 if (key != null && turn != null && turn.threadId == key.threadId && (turn.turnId == null || turn.turnId == key.turnId)) {
                     turn.turnId = key.turnId
                     revokeReviews(turn)
+                    publishIdeaPromptActivity(turn)
                     ClientModeMessage(cancelledTurn = key)
                 } else {
                     PASS_CLIENT
@@ -201,13 +204,38 @@ internal class CodexModeProtocol(
                 if (method == "turn/started") onTurnStarted(threadId, turnId)
                 else onTurnCompleted(threadId, turnId)
             }
+            "thread/name/updated", "thread/tokenUsage/updated" -> {
+                val params = payload.jsonObjectOrNull()?.objectAt("params") ?: return PASS_SERVER
+                val id = params.stringAt("threadId") ?: return PASS_SERVER
+                if (method == "thread/name/updated") {
+                    controller.updateDetails(owner, id) { it.copy(name = params.stringAt("threadName")) }
+                } else {
+                    val usage = params.objectAt("tokenUsage") ?: return PASS_SERVER
+                    controller.updateDetails(owner, id) { it.copy(contextUsedPercent = usage.contextUsedPercent()) }
+                }
+                PASS_SERVER
+            }
             "thread/settings/updated" -> {
                 val params = payload.jsonObjectOrNull()?.objectAt("params")
                 val current = thread
                 if (params?.stringAt("threadId") == current?.id && current != null) {
                     params?.objectAt("threadSettings")?.let { settings ->
-                        current.model = settings.stringAt("model") ?: current.model
-                        if ("reasoningEffort" in settings) current.effort = settings["reasoningEffort"]
+                        // Late start and completion messages can accept the same turn again.
+                        // Supersede only the pending settings explicitly updated by the server.
+                        val turn = activeTurn?.takeIf { it.threadId == current.id }
+                        settings.stringAt("model")?.let {
+                            current.model = it
+                            turn?.model = it
+                        }
+                        (settings["effort"] ?: settings["reasoningEffort"])?.let {
+                            current.effort = it
+                            turn?.effort = it
+                        }
+                        if ("serviceTier" in settings) {
+                            current.fast = settings.stringAt("serviceTier").isFastTier()
+                            turn?.requestedFast = null
+                        }
+                        publishModel(current)
                     }
                 }
                 PASS_SERVER
@@ -619,7 +647,10 @@ internal class CodexModeProtocol(
         if (!ideaPromptEnabled) return
         val turnId = turn.turnId ?: return
         controller.updateIdeaPromptActivity(owner, turn.promptRevision, IdeaPromptActivity(
-            TurnKey(turn.threadId, turnId), turn.terminalRequests.isNotEmpty(), turn.interruptId != null, turn.stopFailed,
+            TurnKey(turn.threadId, turnId), turn.terminalRequests.isNotEmpty(),
+            stopping = turn.interruptId != null || !turn.lease.isActive,
+            stopFailed = turn.stopFailed,
+            acceptsSteering = turn.mode != null,
         ))
     }
 
@@ -694,7 +725,11 @@ internal class CodexModeProtocol(
             CodexMode.MANUAL -> listOfNotNull(defaultInstructions, EDIT_INSTRUCTIONS).joinToString("\n\n")
             else -> defaultInstructions
         }
-        val turn = TurnBinding(current.id, selection, model, effort, controller.snapshot().promptRevision)
+        val turn = TurnBinding(
+            current.id, selection, model, effort, controller.snapshot().promptRevision,
+            requestedFast = params["serviceTier"]?.let { params.stringAt("serviceTier").isFastTier() },
+            fastForTurn = params.stringAt("serviceTierForTurn")?.isFastTier(),
+        )
         activeTurn = turn
         pending[id] = Request.StartTurn(turn)
         val canWrite = selection in WRITE_MODES
@@ -853,15 +888,19 @@ internal class CodexModeProtocol(
             val attachedThread = result?.objectAt("thread")
             val attached = attachedThread?.stringAt("id")
             val model = result?.stringAt("model")
+            val fast = result?.stringAt("serviceTier").isFastTier()
             val correctThread = request.threadId == null || attached == request.threadId
             if (result != null && attached != null && model != null && correctThread &&
                 request.savedOrigin?.matches(attachedThread) != false &&
                 isWorkspace(result.stringAt("cwd")) && result.hasReadOnlyBaseline() &&
-                controller.finishThreadChange(owner, attached, request.savedOrigin?.planOnly == true)
+                controller.finishThreadChange(
+                    owner, attached, request.savedOrigin?.planOnly == true,
+                    CodexThreadDetails(model, result.stringAt("reasoningEffort"), attachedThread.stringAt("name"), fast = fast),
+                )
             ) {
                 resumeThreadId = null
                 val switched = thread?.id != attached
-                thread = ThreadBinding(attached, model, result["reasoningEffort"], request.developerInstructions)
+                thread = ThreadBinding(attached, model, result["reasoningEffort"], request.developerInstructions, fast)
                 ServerModeMessage(
                     resetIdeaPromptOffers = switched && ideaPromptEnabled,
                     resumedThread = request.resume != null,
@@ -954,12 +993,21 @@ internal class CodexModeProtocol(
         thread?.takeIf { it.id == active.threadId }?.let {
             it.model = active.model
             it.effort = active.effort
+            active.requestedFast?.let { fast -> it.fast = fast }
+            publishModel(it)
         }
+    }
+
+    private fun publishModel(current: ThreadBinding) {
+        val effort = (current.effort as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content
+        val fast = activeTurn?.takeIf { it.turnId != null }?.fastForTurn ?: current.fast
+        controller.updateDetails(owner, current.id) { it.copy(model = current.model, effort = effort, fast = fast) }
     }
 
     private fun finishTurn(turn: TurnBinding): TurnKey? {
         revokeReviews(turn)
         activeTurn = null
+        if (turn.fastForTurn != null) thread?.let(::publishModel)
         controller.finishTurn(owner)
         return turn.turnId?.let { TurnKey(turn.threadId, it).also(finishedTurns::add) }
     }
@@ -1071,6 +1119,7 @@ internal class CodexModeProtocol(
         var model: String,
         var effort: JsonElement?,
         val developerInstructions: String?,
+        var fast: Boolean,
     )
 
     private data class ModeSteer(val id: JsonPrimitive, val turn: TurnBinding, val choice: QueuedCodexMode)
@@ -1078,10 +1127,12 @@ internal class CodexModeProtocol(
     private class TurnBinding(
         val threadId: String,
         val mode: CodexMode?,
-        val model: String,
-        val effort: JsonElement,
+        var model: String,
+        var effort: JsonElement,
         val promptRevision: Long,
         val reviewTarget: GitReviewTarget? = null,
+        var requestedFast: Boolean? = null,
+        val fastForTurn: Boolean? = null,
     ) {
         val nativeReview get() = reviewTarget != null
         var turnId: String? = null
@@ -1129,6 +1180,16 @@ internal class CodexModeProtocol(
 }
 
 internal fun JsonObject.objectAt(key: String): JsonObject? = this[key] as? JsonObject
+
+// Codex normalizes the "fast" config value to "priority" in App Server responses.
+private fun String?.isFastTier(): Boolean = this == "priority" || this == "fast"
+
+private fun JsonObject.contextUsedPercent(): Int? {
+    val window = (this["modelContextWindow"] as? JsonPrimitive)?.longOrNull ?: return null
+    val tokens = (objectAt("last")?.get("totalTokens") as? JsonPrimitive)?.longOrNull ?: return null
+    if (window <= 0 || tokens < 0) return null
+    return (100.0 * tokens.coerceAtMost(window) / window).roundToInt()
+}
 
 internal fun JsonObject.stringAt(key: String): String? = (this[key] as? JsonPrimitive)
     ?.takeIf(JsonPrimitive::isString)?.content?.takeIf(String::isNotBlank)

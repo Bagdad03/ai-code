@@ -46,6 +46,7 @@ internal fun installTerminalModeControls(
     val lifetime = Disposer.newCheckedDisposable(sessionLifetime, "Codex terminal mode controls")
     val settings = service<AiCodeSettings>()
     val status = JBLabel().apply { border = JBUI.Borders.empty(3, 8) }
+    val threadStatus = JBLabel().apply { border = JBUI.Borders.empty(3, 8, 0, 8) }
     var renderingMode = false
     val selector = ComboBox(CodexMode.entries.toTypedArray()).apply {
         accessibleContext.accessibleName = "AI Code Mode"
@@ -75,6 +76,7 @@ internal fun installTerminalModeControls(
             subagentControls?.let { add(it, BorderLayout.CENTER) }
             add(JPanel(BorderLayout()).apply {
                 isOpaque = false
+                add(threadStatus, BorderLayout.NORTH)
                 add(status, BorderLayout.CENTER)
                 add(JPanel(java.awt.FlowLayout(java.awt.FlowLayout.TRAILING, JBUI.scale(4), 0)).apply {
                     isOpaque = false
@@ -89,6 +91,10 @@ internal fun installTerminalModeControls(
     fun render() {
         if (lifetime.isDisposed) return
         val snapshot = modes.snapshot()
+        val threadText = terminalThreadText(snapshot)
+        threadStatus.text = threadText
+        threadStatus.toolTipText = threadText
+        threadStatus.isVisible = threadText != null
         status.text = terminalStatusText(snapshot, profile, hideQuotas = settings.hideIdeaQuotas)
         status.toolTipText = when {
             snapshot.threadId == null -> "Mode switching is available when Codex connects."
@@ -140,6 +146,17 @@ internal fun installTerminalModeShortcut(
             return handleModeShortcut(e, widget.component, focusOwner, modes)
         }
     }, lifetime)
+}
+
+internal fun terminalThreadText(snapshot: CodexModeSnapshot): String? {
+    val thread = snapshot.threadId ?: return null
+    val details = snapshot.details
+    val model = details.model ?: return null
+    val effort = details.effort?.let { " $it" }.orEmpty()
+    val speed = if (details.fast) "  ·  Fast" else ""
+    val context = details.contextUsedPercent?.let { "$it% used" } ?: "—"
+    val name = details.name?.map { if (it.isISOControl()) ' ' else it }?.joinToString("") ?: thread.takeLast(8)
+    return "Model: $model$effort$speed  ·  Context: $context  ·  Session: $name"
 }
 
 internal fun terminalStatusText(

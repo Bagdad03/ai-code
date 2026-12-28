@@ -136,6 +136,25 @@ intellijPlatform {
                   <li>Review the tabs using your System Codex installation across IDEA windows before updating it through npm. Tabs with unsent drafts stay open.</li>
                 </ul>
             """.trimIndent()
+        } else if (marketplaceRelease && project.version.toString() == "0.1.37") {
+            changeNotes = """
+                <ul>
+                  <li>The terminal footer shows the model, reasoning effort, context usage, session name and Fast mode when active.</li>
+                  <li>Stage selected code in the terminal while Codex is responding. Press Enter to send it.</li>
+                  <li>Codex and npm discovery now respect quoted Windows PATH entries containing spaces or semicolons.</li>
+                  <li>Install AI Code updates through <strong>Settings &gt; Plugins</strong>.</li>
+                </ul>
+            """.trimIndent()
+        } else if (windowsSystemCodex && !marketplaceRelease && project.version.toString() == "0.1.37") {
+            changeNotes = """
+                <ul>
+                  <li>Updating from 0.1.36? Use <strong>Settings &gt; Plugins &gt; Install Plugin from Disk</strong>. Restart IDEA if prompted.</li>
+                  <li>The terminal footer shows the model, reasoning effort, context usage, session name and Fast mode when active.</li>
+                  <li>Stage selected code in the terminal while Codex is responding. Press Enter to send it.</li>
+                  <li>For subsequent GitHub releases, close all AI Code tabs and choose <strong>Tools &gt; Update AI Code from ZIP...</strong>. AI Code attempts to restore the previous version if activation fails.</li>
+                  <li>Codex and npm discovery now respect quoted Windows PATH entries containing spaces or semicolons.</li>
+                </ul>
+            """.trimIndent()
         }
 
         vendor {

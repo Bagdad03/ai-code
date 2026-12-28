@@ -7,6 +7,11 @@
 - Manual updates and creations review one text file. A Java class rename reviews its declaration, file name and resolved uses together in one IDEA diff window. Apply uses the reviewer-edited documents and rechecks paths and contents before writing. Reject, cancellation, and session teardown resolve pending proposals without writing.
 - Keep Terminal integration optional in `META-INF/plugin-terminal.xml` and attach file references to the owned terminal widget only. The Windows x86-64 package and development sandboxes use the installed Codex CLI. The universal, Linux x86-64 and macOS ARM64 packages include their native clients.
 
+## Plugin ZIP location
+
+- Place every installable plugin ZIP directly in `out/windows-zips/` and link to it there. Keep all versions, platforms, and build variants in this one folder. Do not create per-build subfolders.
+- Keep the standard filename for the latest build. Before replacing a different ZIP with the same name, append the first eight characters of its SHA-256 to the older filename before `.zip`. Keep each `.zip.sha256` file beside its ZIP and verify that both the filename and digest match.
+
 ## Universal plugin ZIP
 
 - Bundle both x86-64 clients in one ZIP. Use `native/build-composer.py --output-dir <shared-output>` on both platforms. After changing the native patch, build both clients from that patch before packaging.

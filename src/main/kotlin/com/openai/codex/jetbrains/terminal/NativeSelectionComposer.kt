@@ -82,7 +82,7 @@ internal class NativeSelectionComposer(
         val snapshot = modes.snapshot()
         val thread = snapshot.threadId ?: return
         if (!attempt.matches(thread, snapshot.promptRevision, activeTabRevision(), keys.inputRevision)) return
-        val input = if (snapshot.canSubmit) screen.referenceInput() else null
+        val input = if (snapshot.canStageSelection) screen.referenceInput() else null
         if (input == null) {
             if (System.nanoTime() - attempt.deadline < 0) {
                 pending = attempt
@@ -97,7 +97,7 @@ internal class NativeSelectionComposer(
     fun stageExplicit(selection: EditorSelection): Boolean {
         val snapshot = modes.snapshot()
         val thread = snapshot.threadId ?: return false
-        if (!snapshot.canSubmit) return false
+        if (!snapshot.canStageSelection) return false
         val input = screen.referenceInput(requireShowing = false) ?: return false
         return stageSelection(thread, input, selection)
     }
@@ -115,6 +115,8 @@ internal class NativeSelectionComposer(
         val reset = input.empty || erase != null
         val text = if (reset) reference else " $reference "
         if (!references.stage(thread, reference, attachment, reset) { pasteIntoTerminal(widget, text, erase.orEmpty()) }) return false
+        // The reference is not visible to hasVisibleReference until the terminal echoes it.
+        keys.protectStagedDraftFromTab()
         soleReference = SoleReference(thread, reference, keys.inputRevision).takeIf { reset }
         return true
     }

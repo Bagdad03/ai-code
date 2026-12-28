@@ -35,12 +35,17 @@ import javax.swing.*;
 import java.awt.Component;
 import java.awt.Container;
 import java.awt.Dialog;
+import java.awt.Toolkit;
 import java.awt.Window;
+import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.file.*;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 public final class WindowsReleaseSmoke implements ProjectActivity {
@@ -56,7 +61,9 @@ public final class WindowsReleaseSmoke implements ProjectActivity {
         return Unit.INSTANCE;
     }
 
-    private enum Phase { READY, COMMAND, PRESET, BASE, SELECT, REVIEW, FOLLOWUP, DONE }
+    private enum Phase { READY, COMMAND, PRESET, BASE, SELECT, REVIEW, FOLLOWUP, DONE, FAST_ON, FAST_OFF,
+        PROMPT, MODE, FOCUS, SELECTOR, BACKSPACE, PENDING_INPUT, DRAFT, EMPTY, REFERENCE, CLEARED, TAB }
+    private static final String F8 = "\u001b[19~";
 
     private static final class Trial {
         final Project project;
@@ -69,6 +76,9 @@ public final class WindowsReleaseSmoke implements ProjectActivity {
         long due;
         int review;
         String thread;
+        String suggestion;
+        Object previousMode;
+        JComboBox<?> modeSelector;
         final String[] cases = {"worktree", "pinned", "drift"};
 
         Trial(Project project) {
@@ -316,9 +326,172 @@ public final class WindowsReleaseSmoke implements ProjectActivity {
                     advance(Phase.DONE);
                 }
                 case DONE -> {
-                    if (ready && screen.contains("Followup complete")) finish(null);
+                    if (!ready || !screen.contains("Followup complete")) return;
+                    if (!Boolean.getBoolean("smoke.checkFast")) {
+                        checkPromptOrFinish();
+                        return;
+                    }
+                    if (!footerMatches(window.getComponent(), false)) return;
+                    tty.write(F8);
+                    advance(Phase.FAST_ON);
+                }
+                case FAST_ON, FAST_OFF -> {
+                    boolean fast = phase == Phase.FAST_ON;
+                    if (!ready || !footerMatches(window.getComponent(), fast)) return;
+                    if (fast) {
+                        tty.write(F8);
+                        advance(Phase.FAST_OFF);
+                    } else checkPromptOrFinish();
+                }
+                case PROMPT -> {
+                    if (!ready || !widget.hasFocus()) return;
+                    suggestion = preview(widget.getComponent());
+                    if (suggestion == null) return;
+                    previousMode = invoke(snapshot, "getMode");
+                    key(widget.getComponent(), KeyEvent.VK_TAB, InputEvent.SHIFT_DOWN_MASK);
+                    advance(Phase.MODE);
+                }
+                case MODE -> {
+                    require(!Objects.equals(previousMode, invoke(snapshot, "getMode")), "Shift+Tab did not switch mode");
+                    require(suggestion.equals(preview(widget.getComponent())), "Suggestion lost after Shift+Tab");
+                    modeSelector = (JComboBox<?>) components(window.getComponent()).filter(c -> c instanceof JComboBox<?> &&
+                        "AI Code Mode".equals(c.getAccessibleContext().getAccessibleName())).findFirst().orElseThrow();
+                    modeSelector.requestFocusInWindow();
+                    advance(Phase.FOCUS);
+                }
+                case FOCUS -> {
+                    require(!widget.hasFocus(), "Mode selector did not take focus");
+                    require(suggestion.equals(preview(widget.getComponent())), "Suggestion lost while choosing mode");
+                    modeSelector.setSelectedItem(previousMode);
+                    advance(Phase.SELECTOR);
+                }
+                case SELECTOR -> {
+                    require(Objects.equals(previousMode, invoke(snapshot, "getMode")), "Footer did not switch mode");
+                    require(suggestion.equals(preview(widget.getComponent())), "Suggestion lost after footer mode change");
+                    key(widget.getComponent(), KeyEvent.VK_BACK_SPACE, 0);
+                    advance(Phase.BACKSPACE);
+                }
+                case BACKSPACE -> {
+                    require(ready && suggestion.equals(preview(widget.getComponent())), "Suggestion lost after Backspace");
+                    // Delay delivery of the typed character to simulate a slow terminal echo.
+                    key(widget.getComponent(), KeyEvent.VK_X, 0);
+                    key(widget.getComponent(), KeyEvent.VK_BACK_SPACE, 0);
+                    advance(Phase.PENDING_INPUT);
+                }
+                case PENDING_INPUT -> {
+                    require(ready, "Expected the old empty prompt before the terminal echoes input");
+                    require(preview(widget.getComponent()) == null, "Suggestion returned before terminal echoed input");
+                    var buffer = com.intellij.terminal.JBTerminalWidget.asJediTermWidget(widget).getTerminalPanel().getTerminalTextBuffer();
+                    // The reader can hold the buffer lock before the model revision changes.
+                    var locked = new CompletableFuture<Boolean>();
+                    var release = new CompletableFuture<Void>();
+                    Thread.startVirtualThread(() -> {
+                        boolean acquired = buffer.tryLock();
+                        locked.complete(acquired);
+                        if (!acquired) return;
+                        try { release.completeOnTimeout(null, 2, TimeUnit.SECONDS).join(); }
+                        finally { buffer.unlock(); }
+                    });
+                    try {
+                        if (!locked.get(2, TimeUnit.SECONDS)) return;
+                        tty.write("x");
+                        checkTabBeforeEcho(widget.getComponent());
+                    } finally { release.complete(null); }
+                    advance(Phase.DRAFT);
+                }
+                case DRAFT -> {
+                    if (!screen.contains("\u203a x")) return;
+                    require(preview(widget.getComponent()) == null, "Suggestion covers a draft");
+                    tty.write("\u007f");
+                    advance(Phase.EMPTY);
+                }
+                case EMPTY -> {
+                    if (!ready || !suggestion.equals(preview(widget.getComponent()))) return;
+                    var buffer = com.intellij.terminal.JBTerminalWidget.asJediTermWidget(widget).getTerminalPanel().getTerminalTextBuffer();
+                    if (!buffer.tryLock()) return;
+                    try {
+                        var type = launcher.getClass().getClassLoader().loadClass("com.openai.codex.jetbrains.terminal.EditorSelection");
+                        var selection = type.getConstructor(String.class, int.class, int.class, int.class, int.class,
+                            String.class, Integer.class, Integer.class).newInstance("sample.txt", 0, 8, 1, 1, "unstaged", 1, 9);
+                        var stage = launcher.getClass().getMethod("stage", Path.class, String.class, type);
+                        var repo = Path.of(project.getBasePath()).resolve("second repo");
+                        require(Boolean.TRUE.equals(stage.invoke(launcher, repo, "sample.txt", selection)), "Selection not staged");
+                        checkTabBeforeEcho(widget.getComponent());
+                    } finally { buffer.unlock(); }
+                    advance(Phase.REFERENCE);
+                }
+                case REFERENCE -> {
+                    if (!screen.contains("\u203a `sample.txt:")) return;
+                    require(screen.lines().anyMatch(line -> line.strip().equals("\u203a `sample.txt:1:1\u20139`")),
+                        "Unexpected reference draft after Tab");
+                    key(widget.getComponent(), KeyEvent.VK_BACK_SPACE, 0);
+                    tty.write("\u007f".repeat(32));
+                    advance(Phase.CLEARED);
+                }
+                case CLEARED -> {
+                    if (!ready || !suggestion.equals(preview(widget.getComponent()))) return;
+                    key(widget.getComponent(), KeyEvent.VK_TAB, 0);
+                    advance(Phase.TAB);
+                }
+                case TAB -> {
+                    if (!screen.contains("\u203a " + suggestion)) return;
+                    require(Boolean.TRUE.equals(invoke(snapshot, "getCanSubmit")), "Tab submitted the suggestion");
+                    finish(null);
                 }
             }
+        }
+
+        void checkPromptOrFinish() throws Exception {
+            if (Boolean.getBoolean("smoke.checkPrompt")) advance(Phase.PROMPT);
+            else finish(null);
+        }
+
+        String preview(Component terminal) {
+            return components(SwingUtilities.getRootPane(terminal).getLayeredPane())
+                .filter(c -> c.isShowing() && "Terminal next prompt preview".equals(c.getName()))
+                .map(c -> c.getAccessibleContext().getAccessibleName()).filter(s -> s.endsWith("   [Tab]"))
+                .map(s -> s.substring(0, s.length() - "   [Tab]".length())).findFirst().orElse(null);
+        }
+
+        // Dispatch synchronously before the terminal can echo the new draft.
+        void checkTabBeforeEcho(Component terminal) {
+            var target = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
+            require(target != null && SwingUtilities.isDescendingFrom(target, terminal), "Terminal focus lost");
+            var queue = com.intellij.ide.IdeEventQueue.getInstance();
+            var lifetime = com.intellij.openapi.util.Disposer.newDisposable();
+            boolean[] forwarded = {false};
+            try {
+                queue.addDispatcher((com.intellij.ide.IdeEventQueue.NonLockedEventDispatcher) e -> {
+                    if (!(e instanceof KeyEvent key) || key.getKeyCode() != KeyEvent.VK_TAB) return false;
+                    if (key.getID() == KeyEvent.KEY_PRESSED) forwarded[0] = true;
+                    return true;
+                }, lifetime);
+                for (int id : new int[]{KeyEvent.KEY_PRESSED, KeyEvent.KEY_RELEASED}) {
+                    queue.dispatchEvent(new KeyEvent(target, id, System.currentTimeMillis(), 0, KeyEvent.VK_TAB, '\t'));
+                }
+                require(!forwarded[0], "Tab forwarded before terminal echo in " + phase);
+            } finally { com.intellij.openapi.util.Disposer.dispose(lifetime); }
+        }
+
+        void key(Component terminal, int code, int modifiers) {
+            var target = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
+            require(target != null && SwingUtilities.isDescendingFrom(target, terminal), "Terminal focus lost");
+            var queue = Toolkit.getDefaultToolkit().getSystemEventQueue();
+            for (int id : new int[]{KeyEvent.KEY_PRESSED, KeyEvent.KEY_RELEASED}) {
+                queue.postEvent(new KeyEvent(target, id, System.currentTimeMillis(), modifiers, code,
+                    code == KeyEvent.VK_TAB ? '\t' : code == KeyEvent.VK_X ? 'x' : KeyEvent.CHAR_UNDEFINED));
+            }
+        }
+
+        boolean footerMatches(Component window, boolean fast) throws Exception {
+            var labels = components(window).filter(Component::isShowing).filter(JLabel.class::isInstance)
+                .map(c -> ((JLabel)c).getText()).filter(t -> t != null && t.startsWith("Model: ")).toList();
+            if (labels.size() != 1) return false;
+            String text = labels.getFirst();
+            if (!text.contains("gpt-6.2-sol") || !text.contains("% used") || !text.contains("Session: ")
+                || text.contains("  Fast  ") != fast) return false;
+            note("Footer " + text);
+            return true;
         }
 
         void finish(Throwable failure) {

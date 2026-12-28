@@ -3,6 +3,7 @@ package com.openai.codex.jetbrains.terminal
 import com.openai.codex.jetbrains.bridge.CodexMode
 import com.openai.codex.jetbrains.bridge.CodexModeController
 import com.openai.codex.jetbrains.bridge.CodexQuotaUsage
+import com.openai.codex.jetbrains.bridge.CodexThreadDetails
 import com.openai.codex.jetbrains.bridge.ThreadAttachment
 import java.awt.Component
 import java.awt.event.InputEvent
@@ -23,6 +24,19 @@ class CodexTerminalModeControlsTest {
     private val terminal = JPanel()
     private val input = JPanel().also(terminal::add)
     private val owner = Any()
+
+    @Test
+    fun `thread line keeps context and model ahead of a long session name`() {
+        assertEquals(null, terminalThreadText(modes.snapshot()))
+        connect()
+        val details = CodexThreadDetails("test-model", "high", "Fix\nparser", 25)
+        val snapshot = modes.snapshot().copy(details = details)
+        assertEquals("Model: test-model high  ·  Context: 25% used  ·  Session: Fix parser", terminalThreadText(snapshot))
+        val fast = snapshot.copy(details = details.copy(fast = true))
+        assertEquals("Model: test-model high  ·  Fast  ·  Context: 25% used  ·  Session: Fix parser", terminalThreadText(fast))
+        val unnamed = snapshot.copy(threadId = "abcdefgh-12345678", details = CodexThreadDetails("test-model"))
+        assertEquals("Model: test-model  ·  Context: —  ·  Session: 12345678", terminalThreadText(unnamed))
+    }
 
     @Test
     fun `footer distinguishes reported usage from unavailable limits`() {

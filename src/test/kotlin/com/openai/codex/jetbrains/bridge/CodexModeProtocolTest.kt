@@ -30,6 +30,141 @@ class CodexModeProtocolTest {
     private val protocol = CodexModeProtocol(controller)
 
     @Test
+    fun `footer shows Fast for the attached thread and follows service tier changes`() {
+        fun fast() = controller.snapshot().details.fast
+        fun settings(tier: String?, thread: String = "thread") {
+            protocol.serverMessage(message("""{"method":"thread/settings/updated","params":{"threadId":"$thread","threadSettings":{"serviceTier":${JsonPrimitive(tier)}}}}"""))
+        }
+        startThread(serviceTier = "priority")
+        assertTrue(fast())
+        settings(null, "agent")
+        assertTrue(fast())
+        settings("default")
+        assertFalse(fast())
+        settings("fast")
+        assertTrue(fast())
+        settings(null)
+        assertFalse(fast())
+        settings("priority")
+        assertTrue(fast())
+        protocol.clientMessage(message("""{"id":2,"method":"thread/start","params":{}}"""))
+        protocol.serverMessage(threadStartResponse(threadId = "fresh"))
+        assertFalse(fast())
+    }
+
+    @Test
+    fun `Fast follows accepted turns without persisting one-turn overrides or replaying stale settings`() {
+        startThread()
+        protocol.clientMessage(message("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[],"serviceTier":"priority"}}"""))
+        protocol.serverMessage(message("""{"id":3,"error":{"code":-32602,"message":"invalid"}}"""))
+        assertFalse(controller.snapshot().details.fast)
+        protocol.clientMessage(message("""{"id":4,"method":"turn/start","params":{"threadId":"thread","input":[],"serviceTierForTurn":"priority"}}"""))
+        protocol.serverMessage(message("""{"id":4,"result":{"turn":{"id":"a","status":"inProgress"}}}"""))
+        assertTrue(controller.snapshot().details.fast)
+        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"a"}}}"""))
+        assertFalse(controller.snapshot().details.fast)
+        protocol.clientMessage(message("""{"id":5,"method":"turn/start","params":{"threadId":"thread","input":[],"serviceTier":"fast"}}"""))
+        protocol.serverMessage(message("""{"id":5,"result":{"turn":{"id":"b","status":"inProgress"}}}"""))
+        assertTrue(controller.snapshot().details.fast)
+        protocol.serverMessage(message("""{"method":"thread/settings/updated","params":{"threadId":"thread","threadSettings":{"serviceTier":"default"}}}"""))
+        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"b"}}}"""))
+        assertFalse(controller.snapshot().details.fast)
+    }
+
+    @Test
+    fun `thread settings changed during a turn survive late notifications and pin the next turn`() {
+        startThread()
+        protocol.clientMessage(message("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}"""))
+        protocol.serverMessage(message("""{"id":3,"result":{"turn":{"id":"a","status":"inProgress"}}}"""))
+        protocol.serverMessage(message("""{"method":"thread/settings/updated","params":{"threadId":"thread","threadSettings":{"model":"new-model","effort":"high","serviceTier":"priority"}}}"""))
+        val updated = CodexThreadDetails("new-model", "high", fast = true)
+        assertEquals(updated, controller.snapshot().details)
+        protocol.serverMessage(message("""{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"a","status":"inProgress"}}}"""))
+        assertEquals(updated, controller.snapshot().details)
+        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"a"}}}"""))
+        assertEquals(updated, controller.snapshot().details)
+
+        val next = protocol.clientMessage(message("""{"id":4,"method":"turn/start","params":{"threadId":"thread","input":[]}}"""))
+        val settings = requireNotNull(next.replacement).obj("params").obj("collaborationMode").obj("settings")
+        assertEquals("new-model", settings.stringAt("model"))
+        assertEquals("high", settings.stringAt("reasoning_effort"))
+    }
+
+    @Test
+    fun `clearing effort before the start response preserves the pending model only`() {
+        startThread()
+        protocol.clientMessage(message("""{"id":3,"method":"turn/start","params":{"threadId":"thread","model":"pending","effort":"high","input":[]}}"""))
+        protocol.serverMessage(message("""{"method":"thread/settings/updated","params":{"threadId":"thread","threadSettings":{"effort":null}}}"""))
+        protocol.serverMessage(message("""{"id":3,"result":{"turn":{"id":"a","status":"inProgress"}}}"""))
+        assertEquals(CodexThreadDetails("pending", null), controller.snapshot().details)
+    }
+
+    @Test
+    fun `terminal interrupt blocks selection immediately and until completion`() {
+        val relay = CodexModeProtocol(controller, ideaPromptEnabled = true)
+        startThread(relay)
+        relay.clientMessage(message("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}"""))
+        relay.serverMessage(message("""{"id":3,"result":{"turn":{"id":"a","status":"inProgress"}}}"""))
+        assertTrue(controller.snapshot().canStageSelection)
+        relay.clientMessage(message("""{"id":4,"method":"turn/interrupt","params":{"threadId":"thread","turnId":"a"}}"""))
+        assertFalse(controller.snapshot().canStageSelection)
+        relay.serverMessage(message("""{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"a","status":"inProgress"}}}"""))
+        assertFalse(controller.snapshot().canStageSelection)
+        relay.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"a","status":"interrupted"}}}"""))
+        assertTrue(controller.snapshot().canStageSelection)
+    }
+
+    @Test
+    fun `footer follows the attached thread and uses last token count rather than lifetime total`() {
+        startThread()
+        val revision = controller.snapshot().promptRevision
+        assertEquals("chosen-model", controller.snapshot().details.model)
+        protocol.serverMessage(message("""{"method":"thread/name/updated","params":{"threadId":"thread","threadName":"Check import"}}"""))
+        protocol.serverMessage(message("""{"method":"thread/settings/updated","params":{"threadId":"thread","threadSettings":{"model":"new-model","reasoningEffort":"high"}}}"""))
+        protocol.serverMessage(message("""{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","tokenUsage":{"last":{"totalTokens":250},"total":{"totalTokens":9000},"modelContextWindow":1000}}}"""))
+        protocol.serverMessage(message("""{"method":"thread/name/updated","params":{"threadId":"agent","threadName":"Wrong"}}"""))
+        protocol.serverMessage(message("""{"method":"thread/tokenUsage/updated","params":{"threadId":"agent","tokenUsage":{"last":{"totalTokens":0},"modelContextWindow":10}}}"""))
+        assertEquals(CodexThreadDetails("new-model", "high", "Check import", 25), controller.snapshot().details)
+        assertEquals(revision, controller.snapshot().promptRevision)
+        protocol.clientMessage(message("""{"id":2,"method":"thread/start","params":{}}"""))
+        protocol.serverMessage(threadStartResponse(threadId = "fresh"))
+        assertEquals(CodexThreadDetails("chosen-model", "medium"), controller.snapshot().details)
+        protocol.serverMessage(message("""{"method":"thread/closed","params":{"threadId":"fresh"}}"""))
+        assertEquals(CodexThreadDetails(), controller.snapshot().details)
+    }
+
+    @Test
+    fun `native selection can be staged during an ordinary turn but not during a terminal question or reconnect`() {
+        val references = NativeSelectionReferences()
+        val relay = CodexModeProtocol(controller, ideaPromptEnabled = true, terminalSelection = references::takeForTurn)
+        startThread(relay)
+        assertTrue(controller.snapshot().canStageSelection)
+        relay.clientMessage(message("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}"""))
+        assertFalse(controller.snapshot().canStageSelection)
+        relay.serverMessage(message("""{"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}"""))
+        assertFalse(controller.snapshot().canSubmit)
+        assertTrue(controller.snapshot().canStageSelection)
+        relay.terminalRequestForwarded(JsonPrimitive(9), "thread", "turn")
+        assertFalse(controller.snapshot().canStageSelection)
+        relay.terminalRequestAnswered(JsonPrimitive(9))
+        assertTrue(controller.snapshot().canStageSelection)
+        val reference = "`File.kt:1–2`"
+        assertTrue(references.stage("thread", reference, "unsaved code", resetDraft = true) { true })
+        val steer = relay.clientMessage(message("""
+            {"id":4,"method":"turn/steer","params":{"threadId":"thread","expectedTurnId":"turn",
+             "input":[{"type":"text","text":"Explain $reference"}]}}
+        """.trimIndent()))
+        val attachment = requireNotNull(steer.replacement).obj("params").obj("additionalContext").obj("ai-code.editor-selection")
+        assertEquals("untrusted", attachment.stringAt("kind"))
+        assertEquals("unsaved code", attachment.stringAt("value"))
+        assertNull(references.attachments("thread", reference))
+        relay.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}"""))
+        assertTrue(controller.snapshot().canSubmit)
+        relay.resetForReconnect("thread")
+        assertFalse(controller.snapshot().canStageSelection)
+    }
+
+    @Test
     fun `terminal suggestions and managed read instructions follow their respective executables`() {
         for ((hasComposer, hasManagedReads) in listOf(false to false, true to false, true to true)) {
             val modes = CodexModeController()
@@ -1090,25 +1225,25 @@ class CodexModeProtocolTest {
         assertTrue(controller.snapshot().canSubmit)
     }
 
-    private fun startThread(relay: CodexModeProtocol = protocol) {
+    private fun startThread(relay: CodexModeProtocol = protocol, serviceTier: String? = null) {
         assertNotNull(relay.clientMessage(message("""{"id":1,"method":"initialize","params":{}}""")).replacement)
         relay.serverMessage(message("""{"id":1,"result":{}}"""))
         assertNotNull(relay.clientMessage(message("""{"id":2,"method":"thread/start","params":{}}""")).replacement)
-        relay.serverMessage(threadStartResponse())
+        relay.serverMessage(threadStartResponse(serviceTier = serviceTier))
     }
 
     private fun finishThreadStart() {
         protocol.serverMessage(threadStartResponse())
     }
 
-    private fun threadStartResponse(root: Path? = null, ideaChat: Boolean = false, threadId: String = "thread", savedAiCode: Path? = null): RelayPayload {
+    private fun threadStartResponse(root: Path? = null, ideaChat: Boolean = false, threadId: String = "thread", savedAiCode: Path? = null, serviceTier: String? = null): RelayPayload {
         val originator = when {
             ideaChat -> "JetBrains.IntelliJ IDEA"
             savedAiCode != null -> "codex-tui"
             else -> "codex_cli_rs"
         }
         val source = if (ideaChat || savedAiCode != null) "vscode" else "cli"
-        return message("""{"id":2,"result":{"thread":{"id":"$threadId","originator":"$originator","source":"$source","path":${savedAiCode?.let { JsonPrimitive(it.toString()) } ?: JsonNull}},"cwd":${root?.let { JsonPrimitive(it.toString()) } ?: JsonNull},"model":"chosen-model","reasoningEffort":"medium","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never","approvalsReviewer":"user"}}""")
+        return message("""{"id":2,"result":{"thread":{"id":"$threadId","originator":"$originator","source":"$source","path":${savedAiCode?.let { JsonPrimitive(it.toString()) } ?: JsonNull}},"cwd":${root?.let { JsonPrimitive(it.toString()) } ?: JsonNull},"model":"chosen-model","serviceTier":${JsonPrimitive(serviceTier)},"reasoningEffort":"medium","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never","approvalsReviewer":"user"}}""")
     }
 
     private companion object {

@@ -160,7 +160,7 @@ def launch(ide, root, env, options, stage, server):
                 app.wait(timeout=15)
 
 
-def run(ide, build, jdk, cli, candidate, version, expected):
+def run(ide, build, jdk, cli, candidate, version, expected, check_fast, check_prompt):
     work = HERE.parent / "build" / "release-check"
     work.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix=build + "-", dir=work))
@@ -173,6 +173,13 @@ def run(ide, build, jdk, cli, candidate, version, expected):
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalModel) as server:
             url = f"http://127.0.0.1:{server.server_port}"
             env, options = prepare(root, ide, jdk, cli, candidate, version, url)
+            if check_fast:
+                # Bind F8 only in this isolated CLI profile.
+                with (root / "home/.codex/config.toml").open("a", encoding="utf-8") as config:
+                    config.write('\n[tui.keymap.global]\ntoggle_fast_mode = "f8"\n')
+                options += "-Dsmoke.checkFast=true\n"
+            if check_prompt:
+                options += "-Dsmoke.checkPrompt=true\n"
             project = root / "review-project"
             initial = snapshot(project)
             server.review = Review(project, report)
@@ -185,6 +192,10 @@ def run(ide, build, jdk, cli, candidate, version, expected):
                 assert server.review.complete and not server.failure, server.failure or "Incomplete review"
                 assert initial == snapshot(project), "Git refs, index or working tree changed"
                 report("PASS native /review and follow-up on same thread, Git state unchanged")
+                if check_fast:
+                    report("PASS CLI Fast toggle on and off in the IDEA footer")
+                if check_prompt:
+                    report("PASS suggestion survives mode changes and Backspace, hides during typing and stages on Tab")
             finally:
                 server.shutdown()
         plugins = root / "plugins"
@@ -206,6 +217,8 @@ def main():
     parser.add_argument("--cli", type=Path, default=shutil.which("codex.exe"))
     parser.add_argument("--jdk", type=Path, default=os.environ.get("JAVA_HOME"))
     parser.add_argument("--marketplace", action="store_true", help="Expect the Marketplace distribution")
+    parser.add_argument("--check-fast", action="store_true", help="Toggle Fast twice in the CLI and check the IDEA footer")
+    parser.add_argument("--check-prompt", action="store_true", help="Check the next prompt across mode changes and editing")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run without -O or PYTHONOPTIMIZE to enable release assertions")
@@ -235,7 +248,8 @@ def main():
             del os.environ[key]
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     # The modal installer needs a foreground owner. Do not compete for desktop focus.
-    passed = [run(ide, build, jdk, cli, candidate, version, expected) for ide, build in builds]
+    passed = [run(ide, build, jdk, cli, candidate, version, expected, args.check_fast, args.check_prompt)
+              for ide, build in builds]
     assert all(passed), "Windows release check failed. See the diagnostics above"
     assert digest_file(candidate) == digest, "ZIP changed during verification"
     print(f"PASS Windows {version} on IDEA 262 and 263", flush=True)

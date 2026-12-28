@@ -22,6 +22,15 @@ internal data class IdeaPromptActivity(
     val waitingInTerminal: Boolean,
     val stopping: Boolean,
     val stopFailed: Boolean,
+    val acceptsSteering: Boolean,
+)
+
+internal data class CodexThreadDetails(
+    val model: String? = null,
+    val effort: String? = null,
+    val name: String? = null,
+    val contextUsedPercent: Int? = null,
+    val fast: Boolean = false,
 )
 
 internal data class CodexModeSnapshot(
@@ -38,7 +47,14 @@ internal data class CodexModeSnapshot(
     val turnRevision: Long = 0,
     val canChoose: Boolean = false,
     val rejectedModeGuidance: CodexMode? = null,
-)
+    val details: CodexThreadDetails = CodexThreadDetails(),
+) {
+    // Editing a native draft does not start a second turn.
+    val canStageSelection: Boolean
+        get() = canSubmit || ideaPromptActivity?.let {
+            it.key.threadId == threadId && it.acceptsSteering && !it.waitingInTerminal && !it.stopping
+        } == true
+}
 
 internal enum class ThreadAttachment {
     ACCEPTED,
@@ -90,6 +106,7 @@ internal class CodexModeController(
     private var rejectedModeGuidance: CodexMode? = null
     private var planOnly = false
     private var threadId: String? = null
+    private var details = CodexThreadDetails()
     private var threadChange: ThreadChange? = null
     private var reconnecting = false
     private var busy = false
@@ -105,8 +122,17 @@ internal class CodexModeController(
     fun snapshot(): CodexModeSnapshot = CodexModeSnapshot(
         selection, !busy && !planOnly, threadId, usage, planOnly, queuedMode?.mode?.takeUnless { it == selection },
         threadId != null && !busy, promptRevision, ideaPromptActivity, accountEmail, turnRevision, canChooseMode(),
-        rejectedModeGuidance,
+        rejectedModeGuidance, details,
     )
+
+    @Synchronized
+    fun updateDetails(owner: Any, thread: String, update: (CodexThreadDetails) -> CodexThreadDetails) {
+        if (session !== owner || threadId != thread) return
+        val updated = update(details)
+        if (updated == details) return
+        details = updated
+        publishChange()
+    }
 
     @Synchronized
     fun updateAccountEmail(owner: Any, email: String?) {
@@ -206,6 +232,7 @@ internal class CodexModeController(
         clearModeGuidance()
         planOnly = false
         threadId = null
+        details = CodexThreadDetails()
         busy = false
         reconnecting = false
         ideaPromptActivity = null
@@ -238,13 +265,19 @@ internal class CodexModeController(
     }
 
     @Synchronized
-    fun finishThreadChange(owner: Any, newThread: String?, planOnly: Boolean = false): Boolean {
+    fun finishThreadChange(
+        owner: Any,
+        newThread: String?,
+        planOnly: Boolean = false,
+        newDetails: CodexThreadDetails = CodexThreadDetails(),
+    ): Boolean {
         val pending = threadChange ?: return false
         if (session !== owner) return false
         val attached = newThread != null && threads.bind(newThread, owner, editable = !planOnly)
         if (attached) {
             if (threadId != newThread) threads.release(threadId, owner)
             clearModeGuidance()
+            details = if (threadId == newThread) newDetails.copy(contextUsedPercent = details.contextUsedPercent) else newDetails
             threadId = newThread
             this.planOnly = planOnly
             selection = when {
@@ -299,6 +332,7 @@ internal class CodexModeController(
         if (session !== owner) return
         if (threadId != threadChange?.resumedThread) threads.release(threadId, owner)
         threadId = null
+        details = CodexThreadDetails()
         reconnecting = false
         selection = CodexMode.MANUAL
         queuedMode = null

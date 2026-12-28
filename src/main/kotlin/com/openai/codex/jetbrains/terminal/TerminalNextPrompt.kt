@@ -17,10 +17,13 @@ import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
+import java.awt.event.HierarchyEvent
+import java.awt.event.HierarchyListener
 import java.awt.event.InputMethodEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import javax.swing.JButton
 import javax.swing.JLabel
@@ -34,10 +37,14 @@ internal class TerminalNextPrompt(
     private val lifetime: CheckedDisposable,
     private val acceptOffer: (IdeaPromptOffer, () -> Boolean) -> Boolean,
     private val onPreviewChanged: (Boolean) -> Unit = {},
+    private val keepPreviewOnBlur: Boolean = false,
 ) {
     private val panel = screen.panel
     private val revision = AtomicLong()
     private var revisionBeforeInput = -1L
+    private var revisionBeforeEdit = -1L
+    private var revisionWithEditedPreview = -1L
+    private var recheckAt = 0L
     private var offer: IdeaPromptOffer? = null
     private var tabHeld = false
     private val preview = object : JLabel() {
@@ -64,12 +71,17 @@ internal class TerminalNextPrompt(
         isVisible = false
     }
     private val timer = Timer(65) { refreshPreview() }
+    private val visibilityListener = HierarchyListener { event ->
+        if (event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L) updatePolling()
+    }
     private val focusListener = object : FocusAdapter() {
         override fun focusGained(event: FocusEvent) = updatePolling()
         override fun focusLost(event: FocusEvent) {
             tabHeld = false
-            timer.stop()
-            hidePreview()
+            if (!keepPreviewOnBlur) {
+                timer.stop()
+                hidePreview()
+            }
         }
     }
     val isPreviewVisible: Boolean get() = preview.isVisible
@@ -79,6 +91,7 @@ internal class TerminalNextPrompt(
         val modelListener = TerminalModelListener { revision.incrementAndGet() }
         buffer.addModelListener(modelListener)
         panel.addFocusListener(focusListener)
+        panel.addHierarchyListener(visibilityListener)
         IdeEventQueue.getInstance().addDispatcher(object : IdeEventQueue.NonLockedEventDispatcher {
             override fun dispatch(e: AWTEvent): Boolean = this@TerminalNextPrompt.dispatch(e)
         }, lifetime)
@@ -87,6 +100,7 @@ internal class TerminalNextPrompt(
             val remove = Runnable {
                 timer.stop()
                 panel.removeFocusListener(focusListener)
+                panel.removeHierarchyListener(visibilityListener)
                 val parent = preview.parent ?: return@Runnable
                 val bounds = preview.bounds
                 parent.remove(preview)
@@ -105,7 +119,8 @@ internal class TerminalNextPrompt(
 
     private fun updatePolling() {
         // Poll only while a suggestion can be shown. Cursor moves can occur without a text change.
-        if (offer != null && widget.hasFocus()) timer.start() else timer.stop()
+        if (lifetime.isDisposed) return
+        if (offer != null && panel.isShowing && (keepPreviewOnBlur || widget.hasFocus())) timer.start() else timer.stop()
         refreshPreview()
     }
 
@@ -119,41 +134,65 @@ internal class TerminalNextPrompt(
             }
         }
         if (!widget.hasFocus()) return false
-        if (event is InputMethodEvent || event is MouseEvent && event.id == MouseEvent.MOUSE_PRESSED &&
-            (SwingUtilities.isMiddleMouseButton(event) || SwingUtilities.isRightMouseButton(event))
-        ) {
-            invalidateScreen()
+        if (event is InputMethodEvent) {
+            invalidateScreen(awaitEcho = event.committedCharacterCount > 0)
             return false
         }
-        if (event !is KeyEvent || event.isConsumed || event.id != KeyEvent.KEY_PRESSED) return false
+        if (event is MouseEvent && event.id == MouseEvent.MOUSE_PRESSED) {
+            if (SwingUtilities.isMiddleMouseButton(event)) invalidateScreen(awaitEcho = true)
+            if (SwingUtilities.isRightMouseButton(event)) invalidateScreen(awaitEcho = false)
+            return false
+        }
+        if (event !is KeyEvent || event.isConsumed) return false
+        if (event.id == KeyEvent.KEY_TYPED && event.isPrintable()) invalidateScreen(awaitEcho = true)
+        if (event.id != KeyEvent.KEY_PRESSED) return false
+        if (isPreviewVisible && event.keyCode == KeyEvent.VK_BACK_SPACE && event.modifiersEx == 0) return false
         if (event.keyCode != KeyEvent.VK_TAB || event.modifiersEx != 0) {
-            if (event.keyCode !in MODIFIER_KEYS) invalidateScreen()
+            if (event.keyCode !in MODIFIER_KEYS) {
+                val paste = event.keyCode == KeyEvent.VK_PASTE ||
+                    event.keyCode == KeyEvent.VK_V && (event.isControlDown || event.isMetaDown) ||
+                    event.keyCode == KeyEvent.VK_INSERT && event.isShiftDown
+                invalidateScreen(awaitEcho = paste || event.isPrintable())
+            }
             return false
         }
         val expected = offer ?: return false
-        if (!isPreviewVisible) return false
+        val visible = isPreviewVisible
+        if (!visible && revisionWithEditedPreview != revision.get()) return false
 
-        // Once Tab targets a visible suggestion, don't forward it as Codex's native queue key.
+        // A pending edit can hide the suggestion before the TTY replaces the empty prompt.
+        // In that interval neither paste the suggestion nor forward Codex's native queue key.
         tabHeld = true
         event.consume()
-        val canPaste = currentBounds() != null
-        invalidateScreen()
+        val canPaste = visible && currentBounds() != null
+        invalidateScreen(awaitEcho = false)
         if (canPaste && acceptOffer(expected) { paste(expected.text) }) {
             showOffer(null)
         }
         return true
     }
 
-    private fun invalidateScreen() {
-        // The TTY can still be drawing the old empty prompt when a keystroke arrives.
+    private fun KeyEvent.isPrintable() = keyChar != KeyEvent.CHAR_UNDEFINED && !keyChar.isISOControl() &&
+        (isAltGraphDown || !isControlDown && !isMetaDown)
+
+    private fun invalidateScreen(awaitEcho: Boolean) {
+        // A no-op key may never redraw the prompt. It must not release a pending edit, though.
         revisionBeforeInput = revision.get()
+        if (awaitEcho) {
+            revisionBeforeEdit = revisionBeforeInput
+            // The TTY reader may own the buffer when Tab arrives, making a second probe inconclusive.
+            if (isPreviewVisible) revisionWithEditedPreview = revisionBeforeInput
+        }
+        recheckAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
         hidePreview()
     }
 
     fun paste(text: String): Boolean = pasteIntoTerminal(widget, text)
 
     private fun currentBounds(): Rectangle? {
-        if (!widget.hasFocus() || revisionBeforeInput == revision.get()) return null
+        if (!keepPreviewOnBlur && !widget.hasFocus()) return null
+        val current = revision.get()
+        if (revisionBeforeEdit == current || revisionBeforeInput == current && System.nanoTime() - recheckAt < 0) return null
         return screen.emptyPromptBounds()
     }
 
@@ -216,7 +255,7 @@ internal fun installSystemCodexNextPrompt(
         return offers.current()?.takeIf { it.key.threadId == snapshot.threadId }
     }
 
-    val prompt = TerminalNextPrompt(widget, screen, lifetime, acceptOffer = { offer, paste ->
+    val prompt = TerminalNextPrompt(widget, screen, lifetime, keepPreviewOnBlur = true, acceptOffer = { offer, paste ->
         val staged = currentOffer() === offer && offers.consume(offer, paste)
         if (staged) keys.protectStagedDraftFromTab()
         staged
