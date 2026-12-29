@@ -48,6 +48,7 @@ internal data class CodexModeSnapshot(
     val canChoose: Boolean = false,
     val rejectedModeGuidance: CodexMode? = null,
     val details: CodexThreadDetails = CodexThreadDetails(),
+    val pausedAfterSwitch: Boolean = false,
 ) {
     // Editing a native draft does not start a second turn.
     val canStageSelection: Boolean
@@ -110,6 +111,7 @@ internal class CodexModeController(
     private var threadChange: ThreadChange? = null
     private var reconnecting = false
     private var busy = false
+    private var pausedAfterSwitch = false
     private var promptRevision = 0L
     private var turnRevision = 0L
     private var ideaPromptActivity: IdeaPromptActivity? = null
@@ -122,7 +124,7 @@ internal class CodexModeController(
     fun snapshot(): CodexModeSnapshot = CodexModeSnapshot(
         selection, !busy && !planOnly, threadId, usage, planOnly, queuedMode?.mode?.takeUnless { it == selection },
         threadId != null && !busy, promptRevision, ideaPromptActivity, accountEmail, turnRevision, canChooseMode(),
-        rejectedModeGuidance, details,
+        rejectedModeGuidance, details, pausedAfterSwitch,
     )
 
     @Synchronized
@@ -201,6 +203,7 @@ internal class CodexModeController(
     }
 
     private fun clearModeGuidance() {
+        pausedAfterSwitch = false
         lastModeChoice = null
         rejectedModeGuidance = null
     }
@@ -318,8 +321,30 @@ internal class CodexModeController(
     }
 
     @Synchronized
-    fun finishTurn(owner: Any) {
+    fun appliedReviewer(owner: Any, choice: QueuedCodexMode) {
         if (session !== owner || !busy) return
+        selection = choice.mode
+        if (queuedMode?.mode == selection) queuedMode = null
+        publishChange()
+    }
+
+    /** Hold the busy state across the interrupted turn and its replacement. */
+    @Synchronized
+    fun continueTurn(owner: Any, choice: QueuedCodexMode): Boolean {
+        if (session !== owner || !busy || queuedMode !== choice || !canChooseMode()) return false
+        selection = choice.mode
+        queuedMode = null
+        clearModeGuidance()
+        ideaPromptActivity = null
+        turnRevision++
+        publishChange()
+        return true
+    }
+
+    @Synchronized
+    fun finishTurn(owner: Any, paused: Boolean = false) {
+        if (session !== owner || !busy) return
+        pausedAfterSwitch = paused
         queuedMode?.let { selection = it.mode }
         queuedMode = null
         busy = false

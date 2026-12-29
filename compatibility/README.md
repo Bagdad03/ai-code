@@ -6,12 +6,12 @@ For the Windows release, follow the [build and verification instructions](../doc
 
 ## Windows release check
 
-Run on an interactive Windows desktop with Python 3.11+, Git, JDK 25 (`JAVA_HOME`), System Codex (`codex.exe` on `PATH`) and both IDEA installations with Terminal enabled. Use the SHA-256 recorded when the candidate was built or signed. The example uses the local GitHub candidate for 0.1.37. Replace the paths, filename and digest for your release.
+Run on an interactive Windows desktop with Python 3.11+, Git, JDK 25 (`JAVA_HOME`), System Codex (`codex.exe` on `PATH`) and both IDEA installations with Terminal enabled. Use the SHA-256 recorded when the candidate was built or signed. The example uses the local GitHub candidate for 0.1.38. Replace the paths, filename and digest for your release.
 
 ```powershell
 python compatibility/windows_release_gate.py `
-    out/windows-zips/codex-cli-review-0.1.37-windows-x86_64.zip `
-    --sha256 0dc6bd9b2b5071d7ddea3fdd808f46f5f451f18ce8b3db2752f05d97aebbb996 `
+    out/windows-zips/codex-cli-review-0.1.38-windows-x86_64.zip `
+    --sha256 9e8826dd1c5155f0f4ddc35fac5f7089f3bbbd851881f917d94bcde4a63365d2 `
     --check-fast --check-prompt `
     --idea 'C:\path\to\IDEA 2026.2' 'C:\path\to\IDEA 2026.3'
 if ($LASTEXITCODE -ne 0) { throw 'Windows release check failed' }

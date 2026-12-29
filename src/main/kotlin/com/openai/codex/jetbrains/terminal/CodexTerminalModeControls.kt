@@ -99,8 +99,8 @@ internal fun installTerminalModeControls(
         status.toolTipText = when {
             snapshot.threadId == null -> "Mode switching is available when Codex connects."
             snapshot.planOnly -> "This dialog is limited to Plan because it cannot use IDEA editing tools."
-            snapshot.rejectedModeGuidance != null -> "Codex rejected guidance for the current request. The selected mode applies to the next request."
-            !snapshot.canChange -> "Plan and Manual send guidance to the current request. The selected mode's permissions apply to the next request."
+            snapshot.rejectedModeGuidance != null -> "Codex could not switch the running request. The selected mode applies to the next request."
+            !snapshot.canChange -> "Changing permissions interrupts and continues the request. Unfinished actions pause for your input."
             else -> "Shift+Tab switches to the next mode."
         }
         renderingMode = true
@@ -167,6 +167,7 @@ internal fun terminalStatusText(
 ): String {
     val account = snapshot.accountEmail ?: profile.displayName
     val next = when {
+        snapshot.pausedAfterSwitch -> "  ·  Paused — check results and send a message to continue"
         snapshot.rejectedModeGuidance != null -> "  ·  ${snapshot.rejectedModeGuidance.displayName} applies to the next request only"
         else -> snapshot.nextMode?.let { "  ·  Next: ${it.displayName}" }.orEmpty()
     }

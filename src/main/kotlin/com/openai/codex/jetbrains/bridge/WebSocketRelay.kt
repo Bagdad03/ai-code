@@ -162,6 +162,9 @@ internal class WebSocketRelay(
         synchronized(ideaPromptDispatch) {
             if (ideaPromptDisconnected || connectionUpstream !== upstream) return
             val message = modeProtocol.prepareModeSteer(choice) ?: return
+            if (message.stringAt("method") == "turn/interrupt") {
+                modeProtocol.activeInterruptTarget()?.let(::dismissTurnReviews)
+            }
             upstream.writeJson(message, masked = true)
         }
     }
@@ -629,11 +632,6 @@ internal class WebSocketRelay(
         val method = JsonRpcMethodScanner.find(frame.payload)
         val responseId = if (method == null) JsonRpcMethodScanner.requestId(frame.payload) else null
         startup?.received(responseId, frame.payload)
-        if (responseId?.isModeSteerId() == true) {
-            val accepted = frame.payload.jsonObjectOrNull()?.objectAt("result") != null
-            modeProtocol.modeSteerResponded(responseId, accepted)
-            return
-        }
         if (responseId?.isEditorConfigId() == true) {
             val request = pendingEditorConfig.get()
             if (request?.id == responseId) {
@@ -698,10 +696,12 @@ internal class WebSocketRelay(
             fileChangeReviews?.dismissInactive()
             if (it.isPrivateReadCallbackId()) return
         }
-        if (decision.error != null && !ideaPromptResponse) client.writeJson(decision.error, masked = false)
+        val privateModeResponse = responseId?.isModeSteerId() == true
+        if (decision.error != null && !ideaPromptResponse && !privateModeResponse) client.writeJson(decision.error, masked = false)
         if (decision.stopRelay) throw WebSocketProtocolException("app server did not honor managed Codex modes")
         if (decision.error != null || ideaPromptResponse) return
         decision.upstreamRequest?.let { request ->
+            if (method == "turn/started") client.write(frame, masked = false)
             if (decision.upstreamDelayMillis == 0L) {
                 upstream.writeJson(request, masked = true)
             } else {
@@ -720,6 +720,7 @@ internal class WebSocketRelay(
             client.writeJson(it, masked = false)
             return
         }
+        if (privateModeResponse) return
         if (method == "item/tool/requestUserInput") {
             val message = frame.payload.jsonObjectOrNull()
             val params = message?.objectAt("params")

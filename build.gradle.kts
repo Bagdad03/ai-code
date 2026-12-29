@@ -117,7 +117,21 @@ intellijPlatform {
         } else {
             "${project.version}-$composerPlatform"
         }
-        if (marketplaceRelease && project.version.toString() == "0.1.32") {
+        if (windowsSystemCodex && project.version.toString() == "0.1.38") {
+            val updateInstructions = if (marketplaceRelease) {
+                "Install AI Code updates through <strong>Settings &gt; Plugins</strong>."
+            } else {
+                "Close all AI Code tabs and choose <strong>Tools &gt; Update AI Code from ZIP...</strong> to update from 0.1.37."
+            }
+            changeNotes = """
+                <ul>
+                  <li>Switch modes during a response with <strong>Shift+Tab</strong> or the footer menu. AI Code keeps the conversation and no longer sends a chat message to request the switch.</li>
+                  <li>When permissions change, AI Code interrupts the response and continues with the new permissions. If an operation may be unfinished, check the result and send a message to continue.</li>
+                  <li>Native reviews and context compaction finish before the new mode takes effect.</li>
+                  <li>$updateInstructions</li>
+                </ul>
+            """.trimIndent()
+        } else if (marketplaceRelease && project.version.toString() == "0.1.32") {
             changeNotes = """
                 <p>First JetBrains Marketplace release for IntelliJ IDEA 2026.2 and 2026.3 on Windows x64.</p>
                 <ul>

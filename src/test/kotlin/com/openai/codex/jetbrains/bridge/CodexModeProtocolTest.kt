@@ -887,80 +887,221 @@ class CodexModeProtocolTest {
         }
     }
 
-    @Test
-    fun `Plan and Manual steer the active turn and keep its permissions until completion`() {
+    private fun activeMode(mode: CodexMode = CodexMode.AUTO) {
         startThread()
-        assertTrue(controller.select(CodexMode.AUTO))
-        val start = upstream("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}""").obj("params")
-        assertEquals("workspaceWrite", start.obj("sandboxPolicy").stringAt("type"))
-        assertTrue(controller.choose(CodexMode.PLAN))
-        val plan = requireNotNull(controller.queuedMode())
-        assertNull(protocol.prepareModeSteer(plan))
+        assertTrue(controller.select(mode))
+        upstream("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"original"}],"serviceTierForTurn":"priority"}}""")
         protocol.serverMessage(message("""{"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}"""))
+    }
 
-        val planMessage = requireNotNull(protocol.prepareModeSteer(plan))
-        val params = planMessage.obj("params")
-        assertEquals("turn/steer", planMessage.stringAt("method"))
+    private fun switch(mode: CodexMode): JsonObject {
+        assertTrue(controller.choose(mode))
+        return requireNotNull(protocol.prepareModeSteer(requireNotNull(controller.queuedMode())))
+    }
+
+    private fun reply(request: JsonObject, result: String = "{}") =
+        protocol.serverMessage(message("""{"id":${request["id"]},"result":$result}"""))
+
+    private fun complete(status: String = "interrupted") =
+        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"$status"}}}"""))
+
+    private fun item(event: String, kind: String = "commandExecution", turn: String = "turn") {
+        protocol.serverMessage(message("""{"method":"item/$event","params":{"threadId":"thread","turnId":"$turn","item":{"id":"cmd","type":"$kind"}}}"""))
+    }
+
+    @Test
+    fun `Manual continues an interrupted turn with fresh permissions and no user text`() {
+        activeMode()
+        item("started")
+        item("completed")
+        val stop = switch(CodexMode.MANUAL)
+        assertEquals("turn/interrupt", stop.stringAt("method"))
+        assertEquals("turn", stop.obj("params").stringAt("turnId"))
+        reply(stop)
+        assertFalse(protocol.mayForwardApproval("thread", "turn"))
+        val next = requireNotNull(complete().upstreamRequest)
+        assertNull(complete().upstreamRequest)
+        assertEquals("turn/start", next.stringAt("method"))
+        val params = next.obj("params")
         assertEquals("thread", params.stringAt("threadId"))
-        assertEquals("turn", params.stringAt("expectedTurnId"))
-        assertEquals(setOf("threadId", "expectedTurnId", "input"), params.keys)
-        assertTrue(params.getValue("input").jsonArray.single().jsonObject.stringAt("text")!!.contains("plan only"))
-        assertNull(protocol.prepareModeSteer(plan))
-        protocol.modeSteerResponded(planMessage.getValue("id") as JsonPrimitive, accepted = true)
-        assertNull(controller.snapshot().rejectedModeGuidance)
-
-        assertTrue(controller.choose(CodexMode.MANUAL))
-        val manual = requireNotNull(controller.queuedMode())
-        val manualMessage = requireNotNull(protocol.prepareModeSteer(manual)).obj("params")
-        assertTrue(manualMessage.getValue("input").jsonArray.single().jsonObject.stringAt("text")!!.contains("next request"))
-        assertTrue(protocol.mayForwardApproval("thread", "turn"))
-        assertNull(protocol.reviewLease("thread", "turn"))
-        assertEquals(CodexMode.AUTO, controller.snapshot().mode)
+        assertTrue(params.getValue("input").jsonArray.isEmpty())
+        assertFalse(params.toString().contains("original"))
+        assertEquals("readOnly", params.obj("sandboxPolicy").stringAt("type"))
+        assertEquals("never", params.stringAt("approvalPolicy"))
+        assertEquals("priority", params.stringAt("serviceTierForTurn"))
+        assertTrue(params.obj("additionalContext").toString().contains("openDiff"))
         assertFalse(controller.snapshot().canSubmit)
-
-        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}"""))
-        assertNull(protocol.prepareModeSteer(manual))
-        assertEquals(CodexMode.MANUAL, controller.snapshot().mode)
-        val next = upstream("""{"id":4,"method":"turn/start","params":{"threadId":"thread","input":[]}}""").obj("params")
-        assertEquals("readOnly", next.obj("sandboxPolicy").stringAt("type"))
-        assertEquals("never", next.stringAt("approvalPolicy"))
+        reply(next, """{"turn":{"id":"next","status":"inProgress"}}""")
+        assertNotNull(protocol.reviewLease("thread", "next"))
+        assertNull(protocol.reviewLease("thread", "turn"))
     }
 
     @Test
-    fun `rejected guidance follows the current choice even after the turn finishes`() {
-        startThread()
-        assertTrue(controller.select(CodexMode.AUTO))
-        upstream("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}""")
-        protocol.serverMessage(message("""{"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}"""))
-        assertTrue(controller.choose(CodexMode.PLAN))
-        val plan = requireNotNull(protocol.prepareModeSteer(requireNotNull(controller.queuedMode())))
-        assertTrue(controller.choose(CodexMode.MANUAL))
-        val manual = requireNotNull(protocol.prepareModeSteer(requireNotNull(controller.queuedMode())))
-        protocol.modeSteerResponded(plan.getValue("id") as JsonPrimitive, accepted = false)
-        assertNull(controller.snapshot().rejectedModeGuidance)
-        assertTrue(protocol.mayForwardApproval("thread", "turn"))
-
-        protocol.serverMessage(message("""{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}"""))
-        protocol.modeSteerResponded(manual.getValue("id") as JsonPrimitive, accepted = false)
-        assertEquals(CodexMode.MANUAL, controller.snapshot().rejectedModeGuidance)
-        assertEquals(CodexMode.MANUAL, controller.snapshot().mode)
-        val next = upstream("""{"id":4,"method":"turn/start","params":{"threadId":"thread","input":[]}}""").obj("params")
-        assertEquals("readOnly", next.obj("sandboxPolicy").stringAt("type"))
-        assertNull(controller.snapshot().rejectedModeGuidance)
+    fun `live reviewer change waits for applied and never interrupts`() {
+        activeMode()
+        val change = switch(CodexMode.WORKSPACE)
+        assertEquals("turn/settings/update", change.stringAt("method"))
+        assertEquals("user", change.obj("params").stringAt("approvalsReviewer"))
+        assertEquals(CodexMode.AUTO, controller.snapshot().mode)
+        reply(change, """{"status":"applied"}""")
+        assertEquals(CodexMode.WORKSPACE, controller.snapshot().mode)
+        assertNull(controller.snapshot().nextMode)
+        val reverse = switch(CodexMode.AUTO)
+        assertEquals("auto_review", reverse.obj("params").stringAt("approvalsReviewer"))
+        reply(reverse, """{"status":"targetUnavailable"}""")
+        assertEquals(CodexMode.WORKSPACE, controller.snapshot().mode)
+        assertEquals(CodexMode.AUTO, controller.snapshot().rejectedModeGuidance)
+        assertNull(complete("completed").upstreamRequest)
     }
 
     @Test
-    fun `a superseded mode selection and write modes do not steer the current turn`() {
-        startThread()
-        upstream("""{"id":3,"method":"turn/start","params":{"threadId":"thread","input":[]}}""")
-        protocol.serverMessage(message("""{"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}"""))
-        assertTrue(controller.choose(CodexMode.PLAN, fromShortcut = true))
-        val plan = requireNotNull(controller.queuedMode())
-        assertTrue(controller.choose(CodexMode.AUTO))
-        assertNull(protocol.prepareModeSteer(plan))
+    fun `an unresolved command pauses for user input instead of retrying`() {
+        activeMode()
+        item("started")
+        val stop = switch(CodexMode.PLAN)
+        item("completed")
+        reply(stop)
+        assertNull(complete().upstreamRequest)
+        assertTrue(controller.snapshot().canSubmit)
+        assertEquals(CodexMode.PLAN, controller.snapshot().mode)
+        assertTrue(com.openai.codex.jetbrains.terminal.terminalStatusText(controller.snapshot(), CodexAccountProfile.PRIMARY).contains("Paused"))
+    }
+
+    @Test
+    fun `superseded choice and unrelated activity do not affect a single continuation`() {
+        activeMode(CodexMode.MANUAL)
+        item("started", turn = "other")
+        item("started", kind = "agentMessage")
+        assertTrue(controller.choose(CodexMode.AUTO, fromShortcut = true))
+        val first = requireNotNull(controller.queuedMode())
+        val stop = switch(CodexMode.PLAN)
+        assertNull(protocol.prepareModeSteer(first))
         assertNull(protocol.prepareModeSteer(requireNotNull(controller.queuedMode())))
-        assertEquals(CodexMode.AUTO, controller.snapshot().nextMode)
+        reply(stop)
+        val params = requireNotNull(complete().upstreamRequest).obj("params")
+        assertEquals("plan", params.obj("collaborationMode").stringAt("mode"))
+    }
+
+    @Test
+    fun `a natural completion wins the race with a mode change`() {
+        activeMode()
+        val stop = switch(CodexMode.MANUAL)
+        reply(stop)
+        assertNull(complete("completed").upstreamRequest)
+        assertTrue(controller.snapshot().canSubmit)
+    }
+
+    @Test
+    fun `explicit terminal cancel overrides an in flight switch`() {
+        activeMode()
+        val stop = switch(CodexMode.MANUAL)
+        protocol.clientMessage(message("""{"id":4,"method":"turn/interrupt","params":{"threadId":"thread","turnId":"turn"}}"""))
+        reply(stop)
+        assertNull(complete().upstreamRequest)
+        assertTrue(controller.snapshot().canSubmit)
+    }
+
+    @Test
+    fun `completion before interrupt acknowledgement continues only on success`() {
+        activeMode()
+        val stop = switch(CodexMode.MANUAL)
+        assertNull(complete().upstreamRequest)
+        assertFalse(controller.snapshot().canSubmit)
+        val next = requireNotNull(reply(stop).upstreamRequest)
+        assertNull(reply(stop).upstreamRequest)
+        protocol.serverMessage(message("""{"id":${next["id"]},"error":{"code":-32600,"message":"invalid"}}"""))
+        assertTrue(controller.snapshot().canSubmit)
+        assertTrue(controller.snapshot().pausedAfterSwitch)
+        upstream("""{"id":42,"method":"turn/start","params":{"threadId":"thread","input":[]}}""")
+        assertFalse(controller.snapshot().pausedAfterSwitch)
+    }
+
+    @Test
+    fun `a rejected interrupt leaves the active mode unchanged`() {
+        activeMode()
+        val stop = switch(CodexMode.PLAN)
+        protocol.serverMessage(message("""{"id":${stop["id"]},"error":{"code":-32600,"message":"invalid"}}"""))
+        assertTrue(protocol.mayForwardApproval("thread", "turn"))
+        assertEquals(CodexMode.AUTO, controller.snapshot().mode)
+        assertEquals(CodexMode.PLAN, controller.snapshot().rejectedModeGuidance)
+        assertNull(complete().upstreamRequest)
+    }
+
+    @Test
+    fun `a command starting while the interrupt is in flight also blocks continuation`() {
+        activeMode()
+        val stop = switch(CodexMode.PLAN)
+        item("started", "dynamicToolCall")
+        item("completed", "dynamicToolCall")
+        reply(stop)
+        assertNull(complete().upstreamRequest)
+        assertTrue(controller.snapshot().pausedAfterSwitch)
+    }
+
+    @Test
+    fun `interrupt cancels a pending editable review without resubmitting it`() {
+        activeMode(CodexMode.MANUAL)
+        val lease = requireNotNull(protocol.beginReview(JsonPrimitive("open"), "thread", "turn"))
+        val stop = switch(CodexMode.AUTO)
+        reply(stop)
+        assertFalse(lease.isActive)
+        assertNull(complete().upstreamRequest)
+        assertTrue(controller.snapshot().pausedAfterSwitch)
+    }
+
+    private fun escape() = protocol.clientMessage(message(
+        """{"id":44,"method":"turn/interrupt","params":{"threadId":"thread","turnId":"turn"}}""",
+    ))
+
+    @Test
+    fun `escape after completion before acknowledgement releases the tab`() {
+        activeMode()
+        val stop = switch(CodexMode.MANUAL)
+        complete()
+        escape()
+        assertTrue(controller.snapshot().canSubmit)
+        assertNull(reply(stop).upstreamRequest)
+    }
+
+    @Test
+    fun `escape during replacement start stops the replacement and never binds the old id`() {
+        activeMode()
+        reply(switch(CodexMode.MANUAL))
+        val next = requireNotNull(complete().upstreamRequest)
+        escape()
+        val started = reply(next, """{"turn":{"id":"new","status":"inProgress"}}""")
+        assertFalse(started.stopRelay)
+        val stop = requireNotNull(started.upstreamRequest)
+        assertEquals("turn/interrupt", stop.stringAt("method"))
+        assertEquals("new", stop.obj("params").stringAt("turnId"))
+        assertNull(protocol.reviewLease("thread","new"))
+    }
+
+    @Test
+    fun `pending mode change blocks applying a diff even before acknowledgement`() {
+        activeMode(CodexMode.MANUAL)
+        val lease = requireNotNull(protocol.beginReview(JsonPrimitive("open"), "thread", "turn"))
+        val stop = switch(CodexMode.AUTO)
+        assertFalse(lease.isActive)
+        assertNull(protocol.beginReview(JsonPrimitive("later"), "thread", "turn"))
+        protocol.serverMessage(message("""{"id":${stop["id"]},"error":{"code":-32600,"message":"invalid"}}"""))
+        assertFalse(lease.isActive)
         assertNotNull(protocol.reviewLease("thread", "turn"))
+    }
+
+    @Test
+    fun `shortcut during interruption delays the continuation until the final choice`() {
+        activeMode()
+        val stop = switch(CodexMode.PLAN)
+        reply(stop)
+        assertTrue(controller.choose(CodexMode.MANUAL, fromShortcut = true))
+        assertNull(complete().upstreamRequest)
+        assertFalse(controller.snapshot().canSubmit)
+        val choice = requireNotNull(controller.queuedMode())
+        java.util.concurrent.TimeUnit.NANOSECONDS.sleep(choice.steerDelayNanos())
+        val next = requireNotNull(protocol.prepareModeSteer(choice))
+        assertEquals("turn/start", next.stringAt("method"))
+        assertEquals(CodexMode.MANUAL, controller.snapshot().mode)
     }
 
     @Test

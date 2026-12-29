@@ -91,7 +91,6 @@ internal class CodexModeProtocol(
     private var closed = false
     private var thread: ThreadBinding? = null
     private var activeTurn: TurnBinding? = null
-    private var pendingModeSteer: ModeSteer? = null
     private var planImplementation: PlanImplementation? = null
     private var resumeVerification: ResumeVerification? = null
 
@@ -143,8 +142,9 @@ internal class CodexModeProtocol(
             "review/start" -> startNativeReview(id, message, params)
             "turn/steer" -> {
                 val turn = activeTurn
-                if (turn?.mode != null && turn.matches(params.stringAt("threadId"), params.stringAt("expectedTurnId"))) {
-                    rewrite(message, JsonObject(params + ("additionalContext" to turnContext(withTerminalSelection(params), turn.mode))))
+                val mode = turn?.mode
+                if (mode != null && turn.matches(params.stringAt("threadId"), params.stringAt("expectedTurnId"))) {
+                    rewrite(message, JsonObject(params + ("additionalContext" to turnContext(withTerminalSelection(params), mode))))
                 } else {
                     PASS_CLIENT
                 }
@@ -153,8 +153,24 @@ internal class CodexModeProtocol(
             "turn/interrupt" -> {
                 val key = params.turnKey()
                 val turn = activeTurn
+                if (key != null && key in finishedTurns) {
+                    if (turn?.previous == key) {
+                        // Esc may still refer to the old turn until the TUI receives turn/started.
+                        revokeReviews(turn)
+                        if (turn.turnId == null) {
+                            turn.cancelOnStart = true
+                            return ClientModeMessage(localResponse = acknowledged(id))
+                        }
+                        return ClientModeMessage(replacement = interrupt(turn, id))
+                    }
+                    return ClientModeMessage(localResponse = acknowledged(id))
+                }
                 if (key != null && turn != null && turn.threadId == key.threadId && (turn.turnId == null || turn.turnId == key.turnId)) {
                     turn.turnId = key.turnId
+                    turn.change = null // Explicit cancellation must not resume the turn.
+                    if (turn.interrupted) {
+                        return ClientModeMessage(cancelledTurn = finishTurn(turn), localResponse = acknowledged(id))
+                    }
                     revokeReviews(turn)
                     publishIdeaPromptActivity(turn)
                     ClientModeMessage(cancelledTurn = key)
@@ -202,7 +218,32 @@ internal class CodexModeProtocol(
                 val turn = params.objectAt("turn") ?: return PASS_SERVER
                 val turnId = turn.stringAt("id") ?: return PASS_SERVER
                 if (method == "turn/started") onTurnStarted(threadId, turnId)
-                else onTurnCompleted(threadId, turnId)
+                else {
+                    val decision = onTurnCompleted(threadId, turnId, turn.stringAt("status"))
+                    if (decision.upstreamRequest != null) {
+                        // A successful handoff is one visible reply. Restore the interruption on failure.
+                        activeTurn?.deferredCompletion = payload.jsonObjectOrNull()
+                    }
+                    decision
+                }
+            }
+            "item/started", "item/completed" -> {
+                val turn = activeTurn ?: return PASS_SERVER
+                if (payload.size > 1024 * 1024) {
+                    if (method == "item/started") turn.unknownOperation = true
+                    return PASS_SERVER
+                }
+                val params = payload.jsonObjectOrNull()?.objectAt("params") ?: return PASS_SERVER
+                if (!turn.matches(params.stringAt("threadId"), params.stringAt("turnId"))) return PASS_SERVER
+                val item = params.objectAt("item") ?: return PASS_SERVER
+                val id = item.stringAt("id") ?: return PASS_SERVER
+                if (method == "item/completed") {
+                    turn.operations.remove(id)
+                } else if (item.stringAt("type") !in PASSIVE_ITEMS) {
+                    turn.operations.add(id)
+                    if (turn.interruptId != null) turn.pause = true
+                }
+                PASS_SERVER
             }
             "thread/name/updated", "thread/tokenUsage/updated" -> {
                 val params = payload.jsonObjectOrNull()?.objectAt("params") ?: return PASS_SERVER
@@ -307,51 +348,103 @@ internal class CodexModeProtocol(
     @Synchronized
     fun prepareModeSteer(choice: QueuedCodexMode): JsonObject? {
         if (closed || controller.queuedMode() !== choice || choice.steerDelayNanos() > 0) return null
-        val turn = activeTurn?.takeIf { it.lease.isActive && it.interruptId == null && !it.nativeReview } ?: return null
+        val turn = activeTurn ?: return null
+        if (turn.interrupted && turn.change?.accepted == true) return continueMode(turn).upstreamRequest
+        if (!turn.lease.isActive || turn.interruptId != null || turn.nativeReview) return null
         val turnId = turn.turnId ?: return null
-        val activeMode = turn.mode ?: return null
-        if (turn.lastSteerChoice === choice ||
-            (choice.mode == turn.lastSteeredMode && pendingModeSteer?.turn !== turn)
-        ) return null
-        val instruction = when (choice.mode) {
-            CodexMode.PLAN -> "For the rest of this request, work on the plan only. Do not start edits or " +
-                "commands that write. If edits have already been made, report them and leave them for review."
-            CodexMode.MANUAL -> "For the rest of this request, stop making direct edits and keep shell commands read-only. " +
-                if (activeMode == CodexMode.MANUAL) {
-                    "Propose any edits through openDiff and wait for review."
-                } else {
-                    "Describe the proposed changes so they can be reviewed using openDiff on the next request."
-                }
-            CodexMode.WORKSPACE, CodexMode.AUTO -> return null
-        }
-        val id = JsonPrimitive(MODE_STEER_PREFIX + UUID.randomUUID())
-        pendingModeSteer = ModeSteer(id, turn, choice)
+        val mode = turn.mode ?: return null
+        if (mode == choice.mode || turn.lastSteerChoice === choice || turn.change != null) return null
+        val live = mode in WRITE_MODES && choice.mode in WRITE_MODES
+        val id = modeRequestId()
+        val change = Request.ModeChange(turn, choice, live)
+        pending[id] = change
+        turn.change = change
         turn.lastSteerChoice = choice
+        if (!live) {
+            turn.interruptId = id
+            turn.pause = turn.hasPendingWork()
+            revokeReviews(turn)
+            publishIdeaPromptActivity(turn)
+        }
         return buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", id)
-            put("method", "turn/steer")
+            put("method", if (live) "turn/settings/update" else "turn/interrupt")
             put("params", buildJsonObject {
                 put("threadId", turn.threadId)
-                put("expectedTurnId", turnId)
-                put("input", JsonArray(listOf(buildJsonObject {
-                    put("type", "text")
-                    put("text", instruction)
-                    put("text_elements", JsonArray(emptyList()))
-                })))
+                put("turnId", turnId)
+                if (live) put("approvalsReviewer", if (choice.mode == CodexMode.AUTO) "auto_review" else "user")
             })
         }
     }
 
-    @Synchronized
-    fun modeSteerResponded(id: JsonPrimitive, accepted: Boolean) {
-        val steer = pendingModeSteer?.takeIf { it.id == id } ?: return
-        pendingModeSteer = null
-        if (accepted) {
-            steer.turn.lastSteeredMode = steer.choice.mode
-        } else {
-            controller.rejectModeGuidance(owner, steer.choice)
+    private fun modeRequestId() = JsonPrimitive(MODE_STEER_PREFIX + UUID.randomUUID())
+
+    private fun modeChangeResponse(change: Request.ModeChange, result: JsonObject?): ServerModeMessage {
+        val turn = change.turn
+        if (activeTurn !== turn || turn.change !== change) return PASS_SERVER
+        if (change.live) {
+            turn.change = null
+            if (result?.stringAt("status") == "applied") {
+                turn.mode = change.choice.mode
+                controller.appliedReviewer(owner, change.choice)
+            } else controller.rejectModeGuidance(owner, change.choice)
+            return PASS_SERVER
         }
+        if (result == null) {
+            turn.change = null
+            turn.interruptId = null
+            controller.rejectModeGuidance(owner, change.choice)
+            if (turn.interrupted) return ServerModeMessage(cancelledTurn = finishTurn(turn, paused = true))
+            // A rejected interruption can accept new proposals but never reactivate existing ones.
+            turn.lease = ReviewLease()
+            publishIdeaPromptActivity(turn)
+            return PASS_SERVER
+        }
+        change.accepted = true
+        if (turn.interrupted) return continueMode(turn)
+        turn.pause = turn.pause || turn.hasPendingWork()
+        revokeReviews(turn)
+        return ServerModeMessage(cancelledTurn = TurnKey(turn.threadId, checkNotNull(turn.turnId)))
+    }
+
+    private fun TurnBinding.hasPendingWork() = unknownOperation || operations.isNotEmpty() || terminalRequests.isNotEmpty() || reviews.isNotEmpty()
+
+    private fun continueMode(turn: TurnBinding): ServerModeMessage {
+        val current = thread ?: return ServerModeMessage(cancelledTurn = finishTurn(turn))
+        val choice = controller.queuedMode()
+        if (choice != null && choice.steerDelayNanos() > 0) {
+            // The shortcut listener will retry after the last key press settles.
+            return ServerModeMessage(cancelledTurn = TurnKey(turn.threadId, checkNotNull(turn.turnId)))
+        }
+        if (turn.pause || turn.hasPendingWork() || choice == null ||
+            !controller.continueTurn(owner, choice)
+        ) return ServerModeMessage(cancelledTurn = finishTurn(turn, paused = true))
+
+        val key = TurnKey(turn.threadId, checkNotNull(turn.turnId))
+        revokeReviews(turn)
+        finishedTurns.add(key)
+        val id = modeRequestId()
+        val start = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("method", "turn/start")
+        }
+        // Never replay the original input, selections, or tool calls.
+        val params = buildJsonObject {
+            put("threadId", current.id)
+            put("input", JsonArray(emptyList()))
+            turn.fastForTurn?.let { put("serviceTierForTurn", if (it) "priority" else "default") }
+            put("additionalContext", buildJsonObject {
+                put("ai-code.continue", applicationContext(
+                    "The user changed AI Code mode. Continue the unfinished request in the new mode. " +
+                        "Check existing results and do not repeat completed actions.",
+                ))
+            })
+        }
+        val next = pinTurn(id, start, params, current, choice.mode)
+        checkNotNull(activeTurn).previous = key
+        return ServerModeMessage(cancelledTurn = key, upstreamRequest = next.replacement)
     }
 
     @Synchronized
@@ -423,7 +516,6 @@ internal class CodexModeProtocol(
         planImplementation = null
         resumeVerification = null
         pending.clear()
-        pendingModeSteer = null
         finishedTurns.clear()
         initialized = false
         thread = null
@@ -440,7 +532,6 @@ internal class CodexModeProtocol(
         planImplementation = null
         resumeVerification = null
         pending.clear()
-        pendingModeSteer = null
         finishedTurns.clear()
         controller.disconnect(owner)
     }
@@ -706,11 +797,13 @@ internal class CodexModeProtocol(
         if (settings.any { (key, value) -> key != "threadId" && (value != JsonNull || key == "serviceTier") }) {
             return rewrite(message, JsonObject(settings))
         }
-        return ClientModeMessage(localResponse = buildJsonObject {
-            put("jsonrpc", "2.0")
-            put("id", id)
-            put("result", JsonObject(emptyMap()))
-        })
+        return ClientModeMessage(localResponse = acknowledged(id))
+    }
+
+    private fun acknowledged(id: JsonPrimitive) = buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("id", id)
+        put("result", JsonObject(emptyMap()))
     }
 
     private fun pinTurn(id: JsonPrimitive, message: JsonObject, params: JsonObject, current: ThreadBinding, selection: CodexMode): ClientModeMessage {
@@ -914,6 +1007,7 @@ internal class CodexModeProtocol(
             }
         }
         is Request.ThreadList -> PASS_SERVER
+        is Request.ModeChange -> modeChangeResponse(request, result)
         is Request.Compact -> {
             if (result == null && activeTurn === request.turn) ServerModeMessage(cancelledTurn = finishTurn(request.turn))
             else PASS_SERVER
@@ -933,7 +1027,10 @@ internal class CodexModeProtocol(
             if (activeTurn !== active) {
                 PASS_SERVER
             } else if (result == null) {
-                ServerModeMessage(cancelledTurn = finishTurn(active))
+                ServerModeMessage(
+                    cancelledTurn = finishTurn(active, paused = id.content.startsWith(MODE_STEER_PREFIX)),
+                    replacement = active.deferredCompletion,
+                )
             } else {
                 val turn = result.objectAt("turn")
                 val turnId = turn?.stringAt("id")
@@ -950,7 +1047,7 @@ internal class CodexModeProtocol(
                     }
                     else -> {
                         acceptTurn(active, turnId)
-                        PASS_SERVER
+                        stopIfCancelled(active)
                     }
                 }
             }
@@ -970,11 +1067,29 @@ internal class CodexModeProtocol(
             return PASS_SERVER
         }
         if (active == null || (active.turnId != null && active.turnId != turnId)) return ServerModeMessage(stopRelay = true)
+        active.previous = null
+        active.deferredCompletion = null
         acceptTurn(active, turnId)
-        return PASS_SERVER
+        return stopIfCancelled(active)
     }
 
-    private fun onTurnCompleted(threadId: String, turnId: String): ServerModeMessage {
+    private fun interrupt(turn: TurnBinding, id: JsonPrimitive) = buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("id", id)
+        put("method", "turn/interrupt")
+        put("params", buildJsonObject {
+            put("threadId", turn.threadId)
+            put("turnId", checkNotNull(turn.turnId))
+        })
+    }
+
+    private fun stopIfCancelled(turn: TurnBinding): ServerModeMessage {
+        if (!turn.cancelOnStart) return PASS_SERVER
+        turn.cancelOnStart = false
+        return ServerModeMessage(upstreamRequest = interrupt(turn, modeRequestId()))
+    }
+
+    private fun onTurnCompleted(threadId: String, turnId: String, status: String?): ServerModeMessage {
         if (TurnKey(threadId, turnId) in finishedTurns) return PASS_SERVER
         val active = activeTurn ?: return PASS_SERVER
         if (active.threadId == threadId && active.reviewWorkerTurnId == turnId) active.reviewWorkerCompleted = true
@@ -984,6 +1099,14 @@ internal class CodexModeProtocol(
             return PASS_SERVER
         }
         acceptTurn(active, turnId)
+        val change = active.change
+        if (status == "interrupted" && change != null && !change.live) {
+            active.interrupted = true
+            if (change.accepted) return continueMode(active)
+            active.pause = active.pause || active.hasPendingWork()
+            revokeReviews(active)
+            return ServerModeMessage(cancelledTurn = TurnKey(threadId, turnId))
+        }
         return ServerModeMessage(cancelledTurn = finishTurn(active))
     }
 
@@ -1004,11 +1127,11 @@ internal class CodexModeProtocol(
         controller.updateDetails(owner, current.id) { it.copy(model = current.model, effort = effort, fast = fast) }
     }
 
-    private fun finishTurn(turn: TurnBinding): TurnKey? {
+    private fun finishTurn(turn: TurnBinding, paused: Boolean = false): TurnKey? {
         revokeReviews(turn)
         activeTurn = null
         if (turn.fastForTurn != null) thread?.let(::publishModel)
-        controller.finishTurn(owner)
+        controller.finishTurn(owner, paused)
         return turn.turnId?.let { TurnKey(turn.threadId, it).also(finishedTurns::add) }
     }
 
@@ -1099,6 +1222,9 @@ internal class CodexModeProtocol(
         data class Compact(val turn: TurnBinding) : Request
         data class ReviewSettings(val turn: TurnBinding, val review: JsonObject) : Request
         data class StartTurn(val turn: TurnBinding) : Request
+        class ModeChange(val turn: TurnBinding, val choice: QueuedCodexMode, val live: Boolean) : Request {
+            var accepted = false
+        }
     }
 
     private data class SavedOrigin(val source: String, val originator: String, val rollout: Path? = null, val planOnly: Boolean) {
@@ -1122,11 +1248,9 @@ internal class CodexModeProtocol(
         var fast: Boolean,
     )
 
-    private data class ModeSteer(val id: JsonPrimitive, val turn: TurnBinding, val choice: QueuedCodexMode)
-
     private class TurnBinding(
         val threadId: String,
-        val mode: CodexMode?,
+        var mode: CodexMode?,
         var model: String,
         var effort: JsonElement,
         val promptRevision: Long,
@@ -1139,11 +1263,18 @@ internal class CodexModeProtocol(
         var reviewWorkerTurnId: String? = null
         var reviewWorkerCompleted = false
         var lastSteerChoice: QueuedCodexMode? = null
-        var lastSteeredMode: CodexMode? = mode
+        var change: Request.ModeChange? = null
+        var interrupted = false
+        var pause = false
+        var unknownOperation = false
+        val operations = mutableSetOf<String>()
         var completedBeforeResponse: String? = null
         var interruptId: JsonPrimitive? = null
         var stopFailed = false
-        val lease = ReviewLease()
+        var lease = ReviewLease()
+        var previous: TurnKey? = null
+        var cancelOnStart = false
+        var deferredCompletion: JsonObject? = null
         val terminalRequests = mutableSetOf<JsonPrimitive>()
 
         fun matches(requestThread: String?, requestTurn: String?) =
@@ -1154,6 +1285,7 @@ internal class CodexModeProtocol(
         val logger: Logger = Logger.getInstance(CodexModeProtocol::class.java)
         val PASS_CLIENT = ClientModeMessage()
         val PASS_SERVER = ServerModeMessage()
+        val PASSIVE_ITEMS = setOf("userMessage", "agentMessage", "reasoning", "plan")
         val WRITE_MODES = setOf(CodexMode.WORKSPACE, CodexMode.AUTO)
         val IDE_TOOLS = setOf(
             OpenDiffToolProtocol.TOOL_NAME, ManualGitToolProtocol.TOOL_NAME, "read_https_resource", "read_git_status", "read_gitlab",
